@@ -64,8 +64,32 @@
 | Host rozpoznał Kindle'a jako port szeregowy (`COM`) zamiast karty sieciowej | Dla `USB\VID_0525&PID_A4A2` systemowy sterownik `usbser.inf` miał wyższy priorytet niż RNDIS | Instalacja oficjalnie podpisanego sterownika Microsoft Update Catalog (`USB Ethernet/RNDIS Gadget`) |
 | Skrypty wysyłane do Kindle'a przez `ssh` / `BusyBox v1.17.1` | Brak `grep -E`, znaki `CRLF`, brak `/sbin` w nieinteraktywnym `PATH` | Używać `grep -e`, końce linii `LF` (strip `\r`) i `export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"` |
 
-## 5. Aplikacja `hello-kindle` (Go + FBInk)
+## 5. Aplikacja `hello-kindle` (Go + FBInk) i autostart
 
 - **Kompilacja:** `GOOS=linux GOARCH=arm GOARM=7,softfloat CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hello-kindle .` (`go1.27.5`, statyczny ELF 32-bit ARM EABI v5, brak `PT_INTERP`/zależności od `libc`, bez `SIGILL`).
-- **Uruchamianie (`hello-kindle/run_hello.sh`):** blokuje wygaszacz (`lipc-set-prop com.lab126.powerd preventScreenSaver 1`), zatrzymuje `lab126_gui`, kopiuje binarkę i `fbink` do `/tmp/` (niezależnie od ewentualnego `noexec` na `/mnt/us`), uruchamia aplikację i w `trap` przywraca `lab126_gui` oraz `preventScreenSaver 0`.
-- **Weryfikacja na żywo:** `dry-run` wykrył `/var/local/kmc/bin/fbink`, ekran poprawnie wyrenderował `Hello, Kindle!` zamiast natywnego UI, a po zakończeniu procesu wszystkie usługi (`lab126_gui`, `framework`, `pillow`, `powerd`) wróciły do stanu `start/running`.
+- **Tryb trwały:** domyślne `-duration 0` utrzymuje aplikację na ekranie do otrzymania `SIGINT`/`SIGTERM`/`SIGHUP` (bez auto-zamykania). Preferowany renderer to `/var/local/kmc/bin/fbink` (z fallbackiem do `/tmp/fbink` i `eips`).
+- **Uruchamianie (`hello-kindle/run_hello.sh`):** blokuje wygaszacz (`lipc-set-prop com.lab126.powerd preventScreenSaver 1`), zatrzymuje `lab126_gui`, kopiuje binarkę (oraz `fbink`, jeśli brak `/var/local/kmc/bin/fbink`) do `/tmp/`, przekazuje `SIGTERM` do procesu potomnego i w `trap` przywraca `lab126_gui` oraz `preventScreenSaver 0`.
+- **Autostart przy bootowaniu (`hello-kindle/hello-kindle.conf` → `/etc/upstart/hello-kindle.conf`, rootfs `ro`):**
+  - Startuje na `started lab126_gui` i odczekuje `sleep 12` (aż ustabilizują się `usbnet`/`sshd`, `powerd` i `/mnt/us`).
+  - Uruchamia się **raz na boot** (flaga `/tmp/hello_autostart_done`), więc powrót do natywnego UI nie powoduje pętli restartów.
+  - Log działania trafia do `/tmp/hello-kindle.log`.
+- **Weryfikacja na żywo:** `hello-kindle start/running` (po > 20 s nadal aktywny), `lab126_gui stop/waiting`, `powerd start/running`, SSH po USB (`192.168.15.244`) w pełni responsywne.
+
+### Bezpieczne wyjście i odzyskiwanie kontroli
+
+Dzięki aktywnemu `usbnet/auto` dostęp `root` po SSH przez USB działa niezależnie od stanu `lab126_gui`:
+
+- **Powrót do natywnego UI w bieżącej sesji:**
+  ```sh
+  /sbin/initctl stop hello-kindle
+  ```
+  *(alternatywnie `killall hello-kindle` — `trap` w `run_hello.sh` przywróci `lab126_gui` i wygaszacz).*
+- **Pominięcie autostartu przy kolejnym boocie (kill-switch):**
+  ```sh
+  touch /mnt/us/STOP_APP
+  ```
+  *(ponowne włączenie: `rm /mnt/us/STOP_APP`).*
+- **Trwałe usunięcie autostartu:**
+  ```sh
+  mntroot rw && rm -f /etc/upstart/hello-kindle.conf && mntroot ro
+  ```

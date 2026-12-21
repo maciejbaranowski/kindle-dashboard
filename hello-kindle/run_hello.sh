@@ -2,7 +2,7 @@
 set -u
 export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"
 
-DURATION="${1:-15s}"
+DURATION="${1:-0s}"
 APP_DIR="/mnt/us/apps/hello"
 BIN_SRC="$APP_DIR/hello-kindle"
 BIN_RUN="/tmp/hello-kindle"
@@ -26,7 +26,13 @@ fi
 
 echo "Using UI_SERVICE=$UI_SERVICE, duration=$DURATION"
 
+CHILD_PID=""
 restore_ui() {
+    if [ -n "$CHILD_PID" ]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+        CHILD_PID=""
+    fi
     echo "Restoring native UI ($UI_SERVICE)..."
     lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
     start "$UI_SERVICE" >/dev/null 2>&1 || true
@@ -39,15 +45,22 @@ lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1 || true
 stop "$UI_SERVICE" || exit 1
 sleep 1
 
-# Copy binaries off noexec /mnt/us into exec-capable /tmp
-for fb_src in /mnt/us/usbnet/bin/fbink /mnt/us/extensions/MRInstaller/bin/PW2/fbink /mnt/us/apps/bin/fbink; do
-    if [ -f "$fb_src" ]; then
-        cp -f "$fb_src" /tmp/fbink
-        chmod 755 /tmp/fbink
-        break
-    fi
-done
+# Copy binaries off potentially noexec /mnt/us into exec-capable /tmp
+if [ ! -x /var/local/kmc/bin/fbink ]; then
+    for fb_src in /mnt/us/usbnet/bin/fbink /mnt/us/extensions/MRInstaller/bin/PW2/fbink /mnt/us/apps/bin/fbink; do
+        if [ -f "$fb_src" ]; then
+            cp -f "$fb_src" /tmp/fbink
+            chmod 755 /tmp/fbink
+            break
+        fi
+    done
+fi
 
 cp -f "$BIN_SRC" "$BIN_RUN"
 chmod 755 "$BIN_RUN"
-"$BIN_RUN" -duration "$DURATION"
+
+# Run in background + wait so sh trap forwards SIGTERM cleanly to child
+"$BIN_RUN" -duration "$DURATION" &
+CHILD_PID=$!
+wait "$CHILD_PID"
+CHILD_PID=""

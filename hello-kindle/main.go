@@ -12,8 +12,8 @@ import (
 )
 
 var fbinkCandidates = []string{
-	"/tmp/fbink",
 	"/var/local/kmc/bin/fbink",
+	"/tmp/fbink",
 	"/mnt/us/usbnet/bin/fbink",
 	"/mnt/us/apps/bin/fbink",
 	"/mnt/us/libkh/bin/fbink",
@@ -52,16 +52,20 @@ func drawScreen(msg string) (string, error) {
 }
 
 func main() {
-	duration := flag.Duration("duration", 15*time.Second, "how long to display message before exiting cleanly")
+	duration := flag.Duration("duration", 0, "how long to display message before exiting (0 = stay open until signal)")
 	dryRun := flag.Bool("dry-run", false, "print message and detected renderer without drawing to framebuffer")
 	flag.Parse()
 
 	host, _ := os.Hostname()
 	now := time.Now().Format("2006-01-02 15:04:05")
+	modeLine := "Mode: persistent\n(SIGTERM / SSH to exit)"
+	if *duration > 0 {
+		modeLine = fmt.Sprintf("Auto-exit: %s", duration.String())
+	}
 	msg := fmt.Sprintf(
-		"Hello, Kindle!\nKT2 | %s/%s | %s\nHost: %s\n%s\nAuto-exit: %s",
+		"Hello, Kindle!\nKT2 | %s/%s | %s\nHost: %s\n%s\n%s",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(),
-		host, now, duration.String(),
+		host, now, modeLine,
 	)
 
 	if *dryRun {
@@ -78,10 +82,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "draw error (%s): %v\n", renderer, err)
 		os.Exit(1)
 	}
-	fmt.Printf("rendered using %s; waiting %s (Ctrl+C to exit)\n", renderer, duration.String())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+
+	if *duration <= 0 {
+		fmt.Printf("rendered using %s; persistent mode (waiting for signal)\n", renderer)
+		sig := <-sigCh
+		fmt.Printf("received %s, exiting cleanly\n", sig)
+		return
+	}
+
+	fmt.Printf("rendered using %s; waiting %s (Ctrl+C to exit)\n", renderer, duration.String())
 	timer := time.NewTimer(*duration)
 	defer timer.Stop()
 
