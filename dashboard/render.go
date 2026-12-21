@@ -667,8 +667,8 @@ func drawRoutesCardOn(img *image.Gray, offsetY int, fs *fontSet, results []Route
 		rowCount = maxDisplayedRoutes
 	}
 
-	rowStep := 23
-	rowStartY := fy0 + 50
+	rowStep := 21
+	rowStartY := fy0 + 49
 	if rowCount <= 2 {
 		rowStartY = fy0 + 62
 		rowStep = 34
@@ -682,7 +682,7 @@ func drawRoutesCardOn(img *image.Gray, offsetY int, fs *fontSet, results []Route
 		baseY := rowStartY + i*rowStep
 
 		if i > 0 {
-			sepOffset := 16
+			sepOffset := 15
 			if rowCount <= 2 {
 				sepOffset = 22
 			} else if rowCount <= 4 {
