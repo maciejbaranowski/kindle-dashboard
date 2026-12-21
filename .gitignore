@@ -1,0 +1,14 @@
+# Pobrane firmware, archiwa i rozpakowane narzędzia (Wariant 1)
+/work/
+
+# Backupy i wrażliwe dane z urządzenia (SN, MAC, keystore, klucze SSH)
+backup_postjb/
+*.keystore
+id_rsa*
+*.pem
+
+# Skompilowane binarki i paczki
+*.bin
+*.zip
+*.tar.xz
+hello-kindle/hello-kindle

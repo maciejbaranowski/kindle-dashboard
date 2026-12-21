@@ -1,0 +1,53 @@
+#!/bin/sh
+set -u
+export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"
+
+DURATION="${1:-15s}"
+APP_DIR="/mnt/us/apps/hello"
+BIN_SRC="$APP_DIR/hello-kindle"
+BIN_RUN="/tmp/hello-kindle"
+
+if [ ! -f "$BIN_SRC" ]; then
+    echo "ERROR: missing $BIN_SRC" >&2
+    exit 1
+fi
+
+# Auto-detect Upstart UI job unless UI_SERVICE is explicitly provided
+if [ -z "${UI_SERVICE:-}" ]; then
+    if initctl status lab126_gui >/dev/null 2>&1; then
+        UI_SERVICE="lab126_gui"
+    elif initctl status framework >/dev/null 2>&1; then
+        UI_SERVICE="framework"
+    else
+        echo "ERROR: could not detect Upstart UI service (try UI_SERVICE=lab126_gui or framework)" >&2
+        exit 1
+    fi
+fi
+
+echo "Using UI_SERVICE=$UI_SERVICE, duration=$DURATION"
+
+restore_ui() {
+    echo "Restoring native UI ($UI_SERVICE)..."
+    lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
+    start "$UI_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$BIN_RUN" /tmp/fbink
+}
+trap restore_ui EXIT INT TERM HUP
+
+lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1 || true
+
+stop "$UI_SERVICE" || exit 1
+sleep 1
+
+# Copy binaries off noexec /mnt/us into exec-capable /tmp
+for fb_src in /mnt/us/usbnet/bin/fbink /mnt/us/extensions/MRInstaller/bin/PW2/fbink /mnt/us/apps/bin/fbink; do
+    if [ -f "$fb_src" ]; then
+        cp -f "$fb_src" /tmp/fbink
+        chmod 755 /tmp/fbink
+        break
+    fi
+done
+
+cp -f "$BIN_SRC" "$BIN_RUN"
+chmod 755 "$BIN_RUN"
+"$BIN_RUN" -duration "$DURATION"
