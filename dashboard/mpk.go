@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,19 +20,7 @@ const (
 	mpkTargetStopCode = "23018" // Kępińska (kierunek Centrum, NIE Poświętne)
 	cuiGTFSListURL    = "https://api.open-data.cui.wroclaw.pl/od2/6/"
 	cuiFileMetaFmt    = "https://api.open-data.cui.wroclaw.pl/od2-files/%d/"
-	mpkBusPositionURL = "https://mpk.wroc.pl/bus_position"
 	defaultMPKCache   = "/mnt/us/apps/dashboard/kepinska_cache.json"
-
-	// North-south (latitude) corridor along Poświętne -> Wołowska -> Kępińska (from GTFS 21.12.2026)
-	// Poświętne loop stops: 51.150208..51.151320 (shape max 51.150312)
-	// Wołowska (23020, southbound): 51.148148
-	// Kępińska (23018, southbound): 51.144205
-	latLoopSouth = 51.14960 // >= this: "na pętli"
-	latLoopNorth = 51.15220
-	latWolowska  = 51.14815 // [latWolowska, latLoopSouth): "ruszył z pętli"
-	latKepinska  = 51.14410 // [latKepinska, latWolowska): "dojeżdża"
-	lonMin       = 17.02500
-	lonMax       = 17.03500
 )
 
 var gtfsDateRe = regexp.MustCompile(`(\d{2})(\d{2})(\d{4})`)
@@ -59,7 +46,6 @@ type TramRow struct {
 	Line     string
 	Headsign string
 	TimeText string
-	Position string // "na pętli", "ruszył z pętli", "dojeżdża", or ""
 }
 
 type cuiResourceResp struct {
@@ -72,20 +58,11 @@ type cuiFileMetaResp struct {
 	DownloadURL string `json:"download_url"`
 }
 
-type mpkVehicle struct {
-	Name string  `json:"name"`
-	Type string  `json:"type"`
-	X    float64 `json:"x"` // latitude (north-south)
-	Y    float64 `json:"y"` // longitude (east-west)
-	K    int64   `json:"k"`
-}
-
 func formatHeadsign(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "Centrum"
 	}
-	// Preserve known acronyms/casing while converting ALL-CAPS headsigns to readable Polish title case.
 	words := strings.Fields(s)
 	for i, w := range words {
 		if w == strings.ToUpper(w) && len([]rune(w)) > 1 {
@@ -444,7 +421,6 @@ func ensureMPKSchedule(client *http.Client, cachePath string, now time.Time) (*M
 
 	dlURL, name, err := pickGTFSDownloadURL(client, today)
 	if err != nil {
-		// Fall back to stale cache if offline
 		if c, cErr := loadMPKCache(cachePath); cErr == nil {
 			return c, nil
 		}
@@ -468,98 +444,32 @@ func ensureMPKSchedule(client *http.Client, cachePath string, now time.Time) (*M
 	return c, nil
 }
 
-func classifyNorthSouth(lat, lon float64) (string, bool) {
-	if lon < lonMin || lon > lonMax {
-		return "", false
-	}
-	if lat >= latLoopSouth && lat <= latLoopNorth {
-		return "na pętli", true
-	}
-	if lat >= latWolowska && lat < latLoopSouth {
-		return "ruszył z pętli", true
-	}
-	if lat >= latKepinska && lat < latWolowska {
-		return "dojeżdża", true
-	}
-	return "", false
-}
-
-func fetchLiveTrams(client *http.Client, lines []string) ([]mpkVehicle, error) {
-	if len(lines) == 0 {
-		return nil, nil
-	}
-	form := url.Values{}
-	for _, l := range lines {
-		form.Add("busList[tram][]", l)
-	}
-	req, err := http.NewRequest(http.MethodPost, mpkBusPositionURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "kindle-dashboard/1.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bus_position HTTP %d", resp.StatusCode)
-	}
-	var vehicles []mpkVehicle
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128*1024)).Decode(&vehicles); err != nil {
-		return nil, err
-	}
-	return vehicles, nil
-}
-
-func buildTramRows(cache *MPKCache, vehicles []mpkVehicle, now time.Time, maxRows int) []TramRow {
+func buildTramRows(cache *MPKCache, now time.Time, maxRows int) ([]TramRow, string) {
 	if cache == nil || len(cache.Departures) == 0 {
-		return nil
+		return nil, ""
 	}
 	nowMins := now.Hour()*60 + now.Minute()
 
-	// Group live corridor trams per line, sorted southernmost (closest to Kępińska) first.
-	type corridorTram struct {
-		lat   float64
-		label string
-	}
-	byLine := map[string][]corridorTram{}
-	for _, v := range vehicles {
-		label, ok := classifyNorthSouth(v.X, v.Y)
-		if !ok {
-			continue
-		}
-		byLine[v.Name] = append(byLine[v.Name], corridorTram{lat: v.X, label: label})
-	}
-	for line := range byLine {
-		list := byLine[line]
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].lat < list[j].lat
-		})
-		byLine[line] = list
-	}
-
 	var rows []TramRow
+	var sig strings.Builder
 	for _, dep := range cache.Departures {
 		if dep.Minutes < nowMins {
 			continue
-		}
-		pos := ""
-		if list := byLine[dep.Line]; len(list) > 0 {
-			pos = list[0].label
-			byLine[dep.Line] = list[1:]
 		}
 		rows = append(rows, TramRow{
 			Line:     dep.Line,
 			Headsign: dep.Headsign,
 			TimeText: dep.TimeText,
-			Position: pos,
 		})
+		sig.WriteString(dep.Line)
+		sig.WriteByte('|')
+		sig.WriteString(dep.Headsign)
+		sig.WriteByte('|')
+		sig.WriteString(dep.TimeText)
+		sig.WriteByte(';')
 		if len(rows) >= maxRows {
 			break
 		}
 	}
-	return rows
+	return rows, sig.String()
 }

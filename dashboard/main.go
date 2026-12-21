@@ -68,7 +68,7 @@ func main() {
 	mpkCachePath := flag.String("mpk-cache", defaultMPKCache, "path to filtered GTFS cache JSON for Kępińska 23018")
 	touchDev := flag.String("touch", "/dev/input/event1", "evdev touch device path")
 	interval := flag.Duration("interval", 30*time.Minute, "automatic weather refresh interval")
-	mpkInterval := flag.Duration("mpk-interval", 60*time.Second, "automatic live tram position refresh interval")
+	clockTick := flag.Duration("clock-tick", 60*time.Second, "local tick to advance displayed tram schedule (zero network)")
 	retryInterval := flag.Duration("retry", 15*time.Second, "retry interval while offline or failing")
 	duration := flag.Duration("duration", 0, "total runtime before exiting (0 = persistent until signal)")
 	once := flag.Bool("once", false, "fetch and render once, then exit")
@@ -84,8 +84,8 @@ func main() {
 	loc := loadLocalTZ()
 
 	client, caStatus := buildHTTPClient(*caFile)
-	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], weather=%s, mpk=%s, retry=%s)\n",
-		*city, caStatus, fontInfo, interval.String(), mpkInterval.String(), retryInterval.String())
+	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], weather=%s, clockTick=%s, retry=%s)\n",
+		*city, caStatus, fontInfo, interval.String(), clockTick.String(), retryInterval.String())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -113,8 +113,8 @@ func main() {
 	var mpkCache *MPKCache
 	var lastTramRows []TramRow
 	var lastTramErr error
-	lastTramLiveOK := false
-	lastTramAt := ""
+	lastTramSig := ""
+	lastFeedDate := ""
 
 	drawWeatherBand := func(refreshing bool) {
 		if *dryRun {
@@ -138,7 +138,7 @@ func main() {
 		if *dryRun {
 			return
 		}
-		img, rerr := renderTramBandImage(fonts, lastTramRows, lastTramErr, lastTramLiveOK, lastTramAt)
+		img, rerr := renderTramBandImage(fonts, lastTramRows, lastTramErr, lastFeedDate)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "tram render error: %v\n", rerr)
 			return
@@ -156,7 +156,7 @@ func main() {
 		img, rerr := renderFullDashboardImage(
 			fonts,
 			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, false,
-			lastTramRows, lastTramErr, lastTramLiveOK, lastTramAt,
+			lastTramRows, lastTramErr, lastFeedDate,
 		)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "full render error: %v\n", rerr)
@@ -199,48 +199,42 @@ func main() {
 		return *interval
 	}
 
-	doFetchMPK := func(reason string) time.Duration {
+	// updateMPK downloads GTFS only when the cached FeedDate differs from today;
+	// otherwise it purely reads the local schedule with zero network activity.
+	updateMPK := func(reason string) (changed bool) {
 		nowLocal := time.Now().In(loc)
 		today := nowLocal.Format("20060102")
 		if mpkCache == nil || mpkCache.FeedDate != today {
 			c, err := ensureMPKSchedule(client, *mpkCachePath, nowLocal)
 			if err != nil {
 				lastTramErr = err
-				lastTramLiveOK = false
-				fmt.Printf("[%s] mpk(%s) schedule error: %v (retry in %s)\n", nowLocal.Format("15:04:05"), reason, err, *retryInterval)
-				return *retryInterval
+				fmt.Printf("[%s] mpk(%s) schedule error: %v\n", nowLocal.Format("15:04:05"), reason, err)
+				return lastTramSig != "ERR"
 			}
 			mpkCache = c
+			lastFeedDate = c.FeedDate
 			fmt.Printf("[%s] mpk(%s) schedule loaded: feed=%s src=%s lines=%v deps=%d\n",
 				nowLocal.Format("15:04:05"), reason, c.FeedDate, c.SourceName, c.Lines, len(c.Departures))
 		}
 
-		vehicles, vErr := fetchLiveTrams(client, mpkCache.Lines)
-		if vErr != nil {
-			lastTramLiveOK = false
-			fmt.Printf("[%s] mpk(%s) live GPS error: %v\n", nowLocal.Format("15:04:05"), reason, vErr)
-		} else {
-			lastTramLiveOK = true
-		}
-
 		lastTramErr = nil
-		lastTramRows = buildTramRows(mpkCache, vehicles, nowLocal, 4)
-		lastTramAt = nowLocal.Format("15:04")
+		rows, sig := buildTramRows(mpkCache, nowLocal, 4)
+		if sig == lastTramSig && reason == "tick" {
+			return false
+		}
+		lastTramRows = rows
+		lastTramSig = sig
 
 		var summary []string
 		for _, r := range lastTramRows {
-			pos := r.Position
-			if pos == "" {
-				pos = "-"
-			}
-			summary = append(summary, fmt.Sprintf("%s %s %s [%s]", r.Line, r.Headsign, r.TimeText, pos))
+			summary = append(summary, fmt.Sprintf("%s %s %s", r.Line, r.Headsign, r.TimeText))
 		}
-		fmt.Printf("[%s] mpk(%s) rows(live=%t): %v\n", nowLocal.Format("15:04:05"), reason, lastTramLiveOK, summary)
-		return *mpkInterval
+		fmt.Printf("[%s] mpk(%s) rows: %v\n", nowLocal.Format("15:04:05"), reason, summary)
+		return true
 	}
 
 	nextWeatherWait := doFetchWeather("startup")
-	nextMPKWait := doFetchMPK("startup")
+	updateMPK("startup")
 	drawFull(true)
 
 	if *once {
@@ -249,8 +243,8 @@ func main() {
 
 	weatherTimer := time.NewTimer(nextWeatherWait)
 	defer weatherTimer.Stop()
-	mpkTimer := time.NewTimer(nextMPKWait)
-	defer mpkTimer.Stop()
+	ticker := time.NewTicker(*clockTick)
+	defer ticker.Stop()
 
 	resetTimer := func(t *time.Timer, d time.Duration) {
 		if !t.Stop() {
@@ -278,9 +272,9 @@ func main() {
 				drawWeatherBand(false)
 				resetTimer(weatherTimer, nextWeatherWait)
 
-				nextMPKWait = doFetchMPK("touch")
-				drawTramBand()
-				resetTimer(mpkTimer, nextMPKWait)
+				if updateMPK("touch") {
+					drawTramBand()
+				}
 			} else {
 				fmt.Printf("[%s] tap (%d,%d)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
 			}
@@ -288,10 +282,10 @@ func main() {
 			nextWeatherWait = doFetchWeather("timer")
 			drawWeatherBand(false)
 			resetTimer(weatherTimer, nextWeatherWait)
-		case <-mpkTimer.C:
-			nextMPKWait = doFetchMPK("timer")
-			drawTramBand()
-			resetTimer(mpkTimer, nextMPKWait)
+		case <-ticker.C:
+			if updateMPK("tick") {
+				drawTramBand()
+			}
 		}
 	}
 }

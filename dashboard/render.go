@@ -478,7 +478,7 @@ func truncateToWidth(face font.Face, s string, maxPx int) string {
 	return s
 }
 
-func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, tramErr error, liveOK bool, checkedAt string) error {
+func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, tramErr error, feedDate string) error {
 	black := color.Gray{Y: 0}
 	dark := color.Gray{Y: 45}
 	mid := color.Gray{Y: 95}
@@ -502,44 +502,29 @@ func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, t
 	}
 	defer metaFace.Close()
 
-	lineFace, err := newFace(fs.bold, 8.8)
+	lineFace, err := newFace(fs.bold, 9.0)
 	if err != nil {
 		return err
 	}
 	defer lineFace.Close()
 
-	dirFace, err := newFace(fs.regular, 8.0)
+	dirFace, err := newFace(fs.regular, 8.4)
 	if err != nil {
 		return err
 	}
 	defer dirFace.Close()
 
-	timeFace, err := newFace(fs.bold, 8.2)
+	timeFace, err := newFace(fs.bold, 8.6)
 	if err != nil {
 		return err
 	}
 	defer timeFace.Close()
 
-	posBoldFace, err := newFace(fs.bold, 7.6)
-	if err != nil {
-		return err
-	}
-	defer posBoldFace.Close()
-
-	posFace, err := newFace(fs.regular, 7.6)
-	if err != nil {
-		return err
-	}
-	defer posFace.Close()
-
 	// Header row
 	drawTextLeft(img, hdrFace, mid, tramFrameX0+18, fy0+22, "KĘPIŃSKA · KIER. CENTRUM")
 	statusLabel := "rozkład"
-	if liveOK {
-		statusLabel = "GPS live"
-	}
-	if checkedAt != "" {
-		statusLabel = fmt.Sprintf("%s · %s", statusLabel, checkedAt)
+	if len(feedDate) == 8 {
+		statusLabel = fmt.Sprintf("rozkład · %s.%s", feedDate[6:8], feedDate[4:6])
 	}
 	drawTextRight(img, metaFace, muted, tramFrameX1-18, fy0+22, statusLabel)
 	drawHorizontalLine(img, tramFrameX0+14, tramFrameX1-14, fy0+30, dividerCol)
@@ -553,16 +538,14 @@ func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, t
 		return nil
 	}
 
-	// Column geometry: line | headsign | planned time | live position
+	// Spacious 3-column layout: line | headsign | planned departure time
 	const (
-		colLineCenter = tramFrameX0 + 38  // x=50
-		pipe1X        = tramFrameX0 + 64  // x=76
-		colDirX       = tramFrameX0 + 76  // x=88
-		colDirMaxW    = 205               // fits cleanly before pipe2
-		pipe2X        = tramFrameX0 + 290 // x=302
-		colTimeCenter = tramFrameX0 + 332 // x=344
-		pipe3X        = tramFrameX0 + 374 // x=386
-		colPosX       = tramFrameX0 + 386 // x=398
+		colLineCenter = tramFrameX0 + 42  // x=54
+		pipe1X        = tramFrameX0 + 72  // x=84
+		colDirX       = tramFrameX0 + 90  // x=102
+		colDirMaxW    = 355               // generous room for full destination names
+		pipe2X        = tramFrameX0 + 462 // x=474
+		colTimeCenter = tramFrameX0 + 516 // x=528
 	)
 
 	rowStartY := fy0 + 54
@@ -571,49 +554,35 @@ func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, t
 		r := rows[i]
 		baseY := rowStartY + i*rowStep
 
-		// Subtle horizontal guide between rows
 		if i > 0 {
 			drawHorizontalLine(img, tramFrameX0+18, tramFrameX1-18, baseY-19, color.Gray{Y: 235})
 		}
 
-		// Column pipes matching requested "linia | kierunek | godzina | położenie"
 		drawVerticalLine(img, pipe1X, baseY-13, baseY+3, dividerCol)
 		drawVerticalLine(img, pipe2X, baseY-13, baseY+3, dividerCol)
-		drawVerticalLine(img, pipe3X, baseY-13, baseY+3, dividerCol)
 
 		drawTextCentered(img, lineFace, black, colLineCenter, baseY, r.Line)
 		drawTextLeft(img, dirFace, dark, colDirX, baseY, truncateToWidth(dirFace, r.Headsign, colDirMaxW))
 		drawTextCentered(img, timeFace, black, colTimeCenter, baseY, r.TimeText)
-
-		switch r.Position {
-		case "dojeżdża":
-			drawTextLeft(img, posBoldFace, black, colPosX, baseY, r.Position)
-		case "ruszył z pętli":
-			drawTextLeft(img, posFace, dark, colPosX, baseY, r.Position)
-		case "na pętli":
-			drawTextLeft(img, posFace, mid, colPosX, baseY, r.Position)
-		default:
-			drawTextLeft(img, posFace, color.Gray{Y: 165}, colPosX, baseY, "—")
-		}
 	}
 	return nil
 }
 
-func renderTramBandImage(fs *fontSet, rows []TramRow, tramErr error, liveOK bool, checkedAt string) (*image.Gray, error) {
+func renderTramBandImage(fs *fontSet, rows []TramRow, tramErr error, feedDate string) (*image.Gray, error) {
 	img := image.NewGray(image.Rect(0, 0, screenWidth, tramBandH))
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
-	if err := drawTramCardOn(img, 0, fs, rows, tramErr, liveOK, checkedAt); err != nil {
+	if err := drawTramCardOn(img, 0, fs, rows, tramErr, feedDate); err != nil {
 		return nil, err
 	}
 	return img, nil
 }
 
-func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, liveOK bool, tCheckedAt string) (*image.Gray, error) {
+func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, feedDate string) (*image.Gray, error) {
 	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, refreshing, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := drawTramCardOn(img, tramBandY, fs, rows, tErr, liveOK, tCheckedAt); err != nil {
+	if err := drawTramCardOn(img, tramBandY, fs, rows, tErr, feedDate); err != nil {
 		return nil, err
 	}
 	return img, nil
