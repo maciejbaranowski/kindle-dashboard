@@ -1,0 +1,12 @@
+{
+  "api_key": "PUT_TOMTOM_API_KEY_HERE",
+  "origin_lat": 51.1079,
+  "origin_lon": 17.0385,
+  "destinations": [
+    {
+      "name": "Example destination",
+      "lat": 51.1000,
+      "lon": 17.0300
+    }
+  ]
+}

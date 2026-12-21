@@ -14,6 +14,7 @@ import (
 const (
 	weatherPNGPath = "/tmp/dashboard_weather.png"
 	tramPNGPath    = "/tmp/dashboard_tram.png"
+	routesPNGPath  = "/tmp/dashboard_routes.png"
 	fullPNGPath    = "/tmp/dashboard_full.png"
 )
 
@@ -66,8 +67,10 @@ func main() {
 	city := flag.String("city", "Wrocław", "city label shown on weather card")
 	caFile := flag.String("ca", defaultCAFile, "path to PEM CA bundle for TLS verification")
 	mpkCachePath := flag.String("mpk-cache", defaultMPKCache, "path to filtered GTFS cache JSON for Kępińska 23018")
+	routesCfgPath := flag.String("routes-config", defaultRoutesConfigPath, "path to TomTom routes JSON config (kept outside git)")
 	touchDev := flag.String("touch", "/dev/input/event1", "evdev touch device path")
 	interval := flag.Duration("interval", 30*time.Minute, "automatic weather refresh interval")
+	routesInterval := flag.Duration("routes-interval", 15*time.Minute, "automatic TomTom car routes refresh interval")
 	clockTick := flag.Duration("clock-tick", 60*time.Second, "local tick to advance displayed tram schedule (zero network)")
 	retryInterval := flag.Duration("retry", 15*time.Second, "retry interval while offline or failing")
 	duration := flag.Duration("duration", 0, "total runtime before exiting (0 = persistent until signal)")
@@ -84,8 +87,8 @@ func main() {
 	loc := loadLocalTZ()
 
 	client, caStatus := buildHTTPClient(*caFile)
-	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], weather=%s, clockTick=%s, retry=%s)\n",
-		*city, caStatus, fontInfo, interval.String(), clockTick.String(), retryInterval.String())
+	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], weather=%s, routes=%s, clockTick=%s, retry=%s)\n",
+		*city, caStatus, fontInfo, interval.String(), routesInterval.String(), clockTick.String(), retryInterval.String())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -115,6 +118,10 @@ func main() {
 	var lastTramErr error
 	lastTramSig := ""
 	lastFeedDate := ""
+
+	var lastRoutes []RouteResult
+	lastRoutesCfgErr := ""
+	lastRoutesAt := ""
 
 	drawWeatherBand := func(refreshing bool) {
 		if *dryRun {
@@ -152,11 +159,30 @@ func main() {
 		}
 	}
 
+	drawRoutesBand := func() {
+		if *dryRun {
+			return
+		}
+		img, rerr := renderRoutesBandImage(fonts, lastRoutes, lastRoutesCfgErr, lastRoutesAt)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "routes render error: %v\n", rerr)
+			return
+		}
+		if serr := savePNG(routesPNGPath, img); serr != nil {
+			fmt.Fprintf(os.Stderr, "routes save error: %v\n", serr)
+			return
+		}
+		if _, derr := drawPNGAt(routesPNGPath, routesBandY, false); derr != nil {
+			fmt.Fprintf(os.Stderr, "routes draw error: %v\n", derr)
+		}
+	}
+
 	drawFull := func(fullClear bool) {
 		img, rerr := renderFullDashboardImage(
 			fonts,
 			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, false,
 			lastTramRows, lastTramErr, lastFeedDate,
+			lastRoutes, lastRoutesCfgErr, lastRoutesAt,
 		)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "full render error: %v\n", rerr)
@@ -199,8 +225,6 @@ func main() {
 		return *interval
 	}
 
-	// updateMPK downloads GTFS only when the cached FeedDate differs from today;
-	// otherwise it purely reads the local schedule with zero network activity.
 	updateMPK := func(reason string) (changed bool) {
 		nowLocal := time.Now().In(loc)
 		today := nowLocal.Format("20060102")
@@ -233,8 +257,55 @@ func main() {
 		return true
 	}
 
+	doFetchRoutes := func(reason string) time.Duration {
+		nowLocal := time.Now().In(loc)
+		cfg, err := loadRoutesConfig(*routesCfgPath)
+		if err != nil {
+			lastRoutes = nil
+			lastRoutesCfgErr = "Brak pliku routes.json (klucz TomTom)"
+			lastRoutesAt = ""
+			fmt.Printf("[%s] routes(%s): config missing/invalid: %v\n", nowLocal.Format("15:04:05"), reason, err)
+			return *routesInterval
+		}
+		if cfg.APIKey == "" {
+			lastRoutes = nil
+			lastRoutesCfgErr = "Brak klucza API TomTom w routes.json"
+			lastRoutesAt = ""
+			fmt.Printf("[%s] routes(%s): empty api_key\n", nowLocal.Format("15:04:05"), reason)
+			return *routesInterval
+		}
+		if len(cfg.Destinations) == 0 {
+			lastRoutes = nil
+			lastRoutesCfgErr = "Brak celów w routes.json"
+			lastRoutesAt = ""
+			fmt.Printf("[%s] routes(%s): no destinations configured\n", nowLocal.Format("15:04:05"), reason)
+			return *routesInterval
+		}
+
+		lastRoutesCfgErr = ""
+		lastRoutes = fetchAllRoutes(client, cfg)
+		lastRoutesAt = nowLocal.Format("15:04")
+
+		allErr := true
+		var summary []string
+		for _, r := range lastRoutes {
+			if r.Err != "" {
+				summary = append(summary, fmt.Sprintf("%s [%s]", r.Name, r.Err))
+			} else {
+				allErr = false
+				summary = append(summary, fmt.Sprintf("%s %dmin (+%d)", r.Name, r.TravelMin, r.DelayMin))
+			}
+		}
+		fmt.Printf("[%s] routes(%s): %v\n", nowLocal.Format("15:04:05"), reason, summary)
+		if allErr {
+			return *retryInterval
+		}
+		return *routesInterval
+	}
+
 	nextWeatherWait := doFetchWeather("startup")
 	updateMPK("startup")
+	nextRoutesWait := doFetchRoutes("startup")
 	drawFull(true)
 
 	if *once {
@@ -243,6 +314,8 @@ func main() {
 
 	weatherTimer := time.NewTimer(nextWeatherWait)
 	defer weatherTimer.Stop()
+	routesTimer := time.NewTimer(nextRoutesWait)
+	defer routesTimer.Stop()
 	ticker := time.NewTicker(*clockTick)
 	defer ticker.Stop()
 
@@ -275,6 +348,10 @@ func main() {
 				if updateMPK("touch") {
 					drawTramBand()
 				}
+
+				nextRoutesWait = doFetchRoutes("touch")
+				drawRoutesBand()
+				resetTimer(routesTimer, nextRoutesWait)
 			} else {
 				fmt.Printf("[%s] tap (%d,%d)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
 			}
@@ -282,6 +359,10 @@ func main() {
 			nextWeatherWait = doFetchWeather("timer")
 			drawWeatherBand(false)
 			resetTimer(weatherTimer, nextWeatherWait)
+		case <-routesTimer.C:
+			nextRoutesWait = doFetchRoutes("timer")
+			drawRoutesBand()
+			resetTimer(routesTimer, nextRoutesWait)
 		case <-ticker.C:
 			if updateMPK("tick") {
 				drawTramBand()

@@ -1,8 +1,9 @@
 # Pobrane firmware, archiwa i rozpakowane narzędzia (Wariant 1)
 /work/
 
-# Backupy i wrażliwe dane z urządzenia (SN, MAC, keystore, klucze SSH)
+# Backupy i wrażliwe dane z urządzenia (SN, MAC, keystore, klucze SSH, API)
 backup_postjb/
+routes.json
 *.keystore
 id_rsa*
 *.pem

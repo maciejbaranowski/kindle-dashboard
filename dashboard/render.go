@@ -22,6 +22,8 @@ const (
 	weatherBandH = 160 // top 20% of 800px screen
 	tramBandY    = 160 // next 20% directly below weather (y=160..320)
 	tramBandH    = 160
+	routesBandY  = 320 // next 20% directly below trams (y=320..480)
+	routesBandH  = 160
 	dpi          = 167 // Kindle 7 (KT2) panel DPI
 
 	// Outer delicate weather frame inside top 20%
@@ -35,6 +37,12 @@ const (
 	tramFrameY0 = 0
 	tramFrameX1 = screenWidth - 13
 	tramFrameY1 = tramBandH - 13
+
+	// Outer delicate car routes frame inside y=320..480 (same style & 13px gap below tram frame)
+	routesFrameX0 = 12
+	routesFrameY0 = 0
+	routesFrameX1 = screenWidth - 13
+	routesFrameY1 = routesBandH - 13
 
 	// Visual square refresh icon button (half the width of the old 106px pill)
 	refreshBtnX0 = 520
@@ -577,12 +585,149 @@ func renderTramBandImage(fs *fontSet, rows []TramRow, tramErr error, feedDate st
 	return img, nil
 }
 
-func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, feedDate string) (*image.Gray, error) {
+func drawRoutesCardOn(img *image.Gray, offsetY int, fs *fontSet, results []RouteResult, cfgErr string, checkedAt string) error {
+	black := color.Gray{Y: 0}
+	dark := color.Gray{Y: 45}
+	mid := color.Gray{Y: 95}
+	muted := color.Gray{Y: 130}
+	borderCol := color.Gray{Y: 90}
+	dividerCol := color.Gray{Y: 195}
+
+	fy0 := offsetY + routesFrameY0
+	fy1 := offsetY + routesFrameY1
+	drawRoundedRect(img, routesFrameX0, fy0, routesFrameX1, fy1, 12, 2, borderCol)
+
+	hdrFace, err := newFace(fs.bold, 6.8)
+	if err != nil {
+		return err
+	}
+	defer hdrFace.Close()
+
+	metaFace, err := newFace(fs.regular, 6.0)
+	if err != nil {
+		return err
+	}
+	defer metaFace.Close()
+
+	nameFace, err := newFace(fs.regular, 8.2)
+	if err != nil {
+		return err
+	}
+	defer nameFace.Close()
+
+	timeFace, err := newFace(fs.bold, 8.4)
+	if err != nil {
+		return err
+	}
+	defer timeFace.Close()
+
+	delayBoldFace, err := newFace(fs.bold, 7.6)
+	if err != nil {
+		return err
+	}
+	defer delayBoldFace.Close()
+
+	delayFace, err := newFace(fs.regular, 7.6)
+	if err != nil {
+		return err
+	}
+	defer delayFace.Close()
+
+	drawTextLeft(img, hdrFace, mid, routesFrameX0+18, fy0+22, "SAMOCHÓD · RUCH LIVE")
+	statusLabel := "TomTom"
+	if checkedAt != "" {
+		statusLabel = fmt.Sprintf("TomTom · %s", checkedAt)
+	} else if cfgErr != "" {
+		statusLabel = "brak konfiguracji"
+	}
+	drawTextRight(img, metaFace, muted, routesFrameX1-18, fy0+22, statusLabel)
+	drawHorizontalLine(img, routesFrameX0+14, routesFrameX1-14, fy0+30, dividerCol)
+
+	if cfgErr != "" || len(results) == 0 {
+		msg := "Brak tras — uzupełnij routes.json"
+		if cfgErr != "" {
+			msg = cfgErr
+		}
+		drawTextLeft(img, nameFace, dark, routesFrameX0+18, fy0+82, msg)
+		return nil
+	}
+
+	// Column layout supporting up to 5 rows: destination | travel time | traffic delay
+	const (
+		colNameX      = routesFrameX0 + 18  // x=30
+		colNameMaxW   = 300
+		pipe1X        = routesFrameX0 + 328 // x=340
+		colTimeCenter = routesFrameX0 + 392 // x=404
+		pipe2X        = routesFrameX0 + 456 // x=468
+		colDelayX     = routesFrameX0 + 468 // x=480
+	)
+
+	rowCount := len(results)
+	if rowCount > maxDisplayedRoutes {
+		rowCount = maxDisplayedRoutes
+	}
+
+	rowStep := 23
+	rowStartY := fy0 + 50
+	if rowCount <= 2 {
+		rowStartY = fy0 + 62
+		rowStep = 34
+	} else if rowCount <= 4 {
+		rowStartY = fy0 + 54
+		rowStep = 27
+	}
+
+	for i := 0; i < rowCount; i++ {
+		r := results[i]
+		baseY := rowStartY + i*rowStep
+
+		if i > 0 {
+			sepOffset := 16
+			if rowCount <= 2 {
+				sepOffset = 22
+			} else if rowCount <= 4 {
+				sepOffset = 19
+			}
+			drawHorizontalLine(img, routesFrameX0+18, routesFrameX1-18, baseY-sepOffset, color.Gray{Y: 235})
+		}
+
+		drawVerticalLine(img, pipe1X, baseY-12, baseY+3, dividerCol)
+		drawVerticalLine(img, pipe2X, baseY-12, baseY+3, dividerCol)
+
+		drawTextLeft(img, nameFace, dark, colNameX, baseY, truncateToWidth(nameFace, r.Name, colNameMaxW))
+		if r.Err != "" {
+			drawTextCentered(img, delayFace, mid, colTimeCenter, baseY, r.Err)
+			drawTextLeft(img, delayFace, color.Gray{Y: 165}, colDelayX, baseY, "—")
+			continue
+		}
+		drawTextCentered(img, timeFace, black, colTimeCenter, baseY, fmt.Sprintf("%d min", r.TravelMin))
+		if r.DelayMin > 0 {
+			drawTextLeft(img, delayBoldFace, black, colDelayX, baseY, fmt.Sprintf("+%d min", r.DelayMin))
+		} else {
+			drawTextLeft(img, delayFace, mid, colDelayX, baseY, "płynnie")
+		}
+	}
+	return nil
+}
+
+func renderRoutesBandImage(fs *fontSet, results []RouteResult, cfgErr string, checkedAt string) (*image.Gray, error) {
+	img := image.NewGray(image.Rect(0, 0, screenWidth, routesBandH))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
+	if err := drawRoutesCardOn(img, 0, fs, results, cfgErr, checkedAt); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, feedDate string, routes []RouteResult, routesCfgErr string, routesAt string) (*image.Gray, error) {
 	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, refreshing, true)
 	if err != nil {
 		return nil, err
 	}
 	if err := drawTramCardOn(img, tramBandY, fs, rows, tErr, feedDate); err != nil {
+		return nil, err
+	}
+	if err := drawRoutesCardOn(img, routesBandY, fs, routes, routesCfgErr, routesAt); err != nil {
 		return nil, err
 	}
 	return img, nil
