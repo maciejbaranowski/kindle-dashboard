@@ -346,8 +346,8 @@ func drawRefreshIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.G
 }
 
 func drawPowerIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.Gray) {
-	// Classic power icon: open circle (gap at top) + vertical stem
-	drawAntiAliasedArc(img, cx, cy, radius, stroke, -50, 230, fg)
+	// Classic power icon: open circle (symmetric 80-deg gap centered at 270 deg / 12 o'clock) + vertical stem
+	drawAntiAliasedArc(img, cx, cy, radius, stroke, 310, 230, fg)
 	halfStroke := stroke / 2
 	stemTop := cy - radius - 2.5
 	stemBot := cy - 1.5
