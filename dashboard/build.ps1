@@ -1,6 +1,6 @@
 param(
     [string]$GoArm = "7,softfloat",
-    [string]$Output = "hello-kindle"
+    [string]$Output = "kindle-dashboard"
 )
 
 $ErrorActionPreference = "Stop"

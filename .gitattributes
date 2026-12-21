@@ -1,0 +1,3 @@
+# Enforce Unix LF line endings for scripts running on Kindle
+*.sh text eol=lf
+*.conf text eol=lf

@@ -1,4 +1,4 @@
-# Kindle 7 (KT2) — Setup Log (JB + zabezpieczenia + Hello World)
+# Kindle 7 (KT2) — Setup Log (JB + zabezpieczenia + Dashboard)
 
 > Zwięzły opis faktycznie wykonanych kroków, napotkanych problemów i obejść.
 > Brak danych wrażliwych (pełnego SN, adresu MAC, ścieżek lokalnych ani kluczy).
@@ -50,7 +50,8 @@
 - **Blokada domen Amazonu (`/etc/hosts`):** wklejony blok `# BEGIN block_amazon` … `# END block_amazon` z `block_amazon-v1.0.1` (32 wpisy `127.0.0.1`), `rootfs` przywrócony do `ro`.
   - **NTP pozostawione odblokowane** (`#127.0.0.1 kindle-time.amazon.com`, `#127.0.0.1 ntp-g7g.amazon.com`) — bez poprawnego zegara weryfikacja TLS w aplikacjach Go nie zadziała.
 - **Dostęp `root`:** logowanie kluczem SSH w sieci USB-only (bez wystawiania SSH w Wi-Fi).
-- **Klucze/artefakty poza gitem:** `.gitignore` wyklucza `/work/`, `backup_postjb/`, `*.keystore`, `id_rsa*`, `*.pem`, `*.bin`, `*.zip`, `*.tar.xz` i binarkę `hello-kindle/hello-kindle`.
+- **Klucze/artefakty poza gitem:** `.gitignore` wyklucza `/work/`, `backup_postjb/`, `*.keystore`, `id_rsa*`, `*.pem`, `*.bin`, `*.zip`, `*.tar.xz` i binarkę `dashboard/kindle-dashboard`.
+- **Rozszerzony `/etc/hosts` (36 wpisów):** poza listą `block_amazon-v1.0.1` dopisano blokadę `softwareupdates.amazon.com`, `kindle-updates.amazon.com`, `updates.amazon.com` i `d1s31zyz7dcc2d.cloudfront.net` (NTP pozostawione odblokowane).
 
 ## 4. Napotkane problemy i obejścia
 
@@ -64,16 +65,19 @@
 | Host rozpoznał Kindle'a jako port szeregowy (`COM`) zamiast karty sieciowej | Dla `USB\VID_0525&PID_A4A2` systemowy sterownik `usbser.inf` miał wyższy priorytet niż RNDIS | Instalacja oficjalnie podpisanego sterownika Microsoft Update Catalog (`USB Ethernet/RNDIS Gadget`) |
 | Skrypty wysyłane do Kindle'a przez `ssh` / `BusyBox v1.17.1` | Brak `grep -E`, znaki `CRLF`, brak `/sbin` w nieinteraktywnym `PATH` | Używać `grep -e`, końce linii `LF` (strip `\r`) i `export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"` |
 
-## 5. Aplikacja `hello-kindle` (Go + FBInk) i autostart
+## 5. Aplikacja `kindle-dashboard` (Go + FBInk), sieć i autostart
 
-- **Kompilacja:** `GOOS=linux GOARCH=arm GOARM=7,softfloat CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hello-kindle .` (`go1.27.5`, statyczny ELF 32-bit ARM EABI v5, brak `PT_INTERP`/zależności od `libc`, bez `SIGILL`).
-- **Tryb trwały:** domyślne `-duration 0` utrzymuje aplikację na ekranie do otrzymania `SIGINT`/`SIGTERM`/`SIGHUP` (bez auto-zamykania). Preferowany renderer to `/var/local/kmc/bin/fbink` (z fallbackiem do `/tmp/fbink` i `eips`).
-- **Uruchamianie (`hello-kindle/run_hello.sh`):** blokuje wygaszacz (`lipc-set-prop com.lab126.powerd preventScreenSaver 1`), zatrzymuje `lab126_gui`, kopiuje binarkę (oraz `fbink`, jeśli brak `/var/local/kmc/bin/fbink`) do `/tmp/`, przekazuje `SIGTERM` do procesu potomnego i w `trap` przywraca `lab126_gui` oraz `preventScreenSaver 0`.
-- **Autostart przy bootowaniu (`hello-kindle/hello-kindle.conf` → `/etc/upstart/hello-kindle.conf`, rootfs `ro`):**
-  - Startuje na `started lab126_gui` i odczekuje `sleep 12` (aż ustabilizują się `usbnet`/`sshd`, `powerd` i `/mnt/us`).
-  - Uruchamia się **raz na boot** (flaga `/tmp/hello_autostart_done`), więc powrót do natywnego UI nie powoduje pętli restartów.
-  - Log działania trafia do `/tmp/hello-kindle.log`.
-- **Weryfikacja na żywo:** `hello-kindle start/running` (po > 20 s nadal aktywny), `lab126_gui stop/waiting`, `powerd start/running`, SSH po USB (`192.168.15.244`) w pełni responsywne.
+- **Kompilacja:** `GOOS=linux GOARCH=arm GOARM=7,softfloat CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kindle-dashboard .` (`go1.27.5`, statyczny ELF 32-bit ARM EABI v5, brak `PT_INTERP`/zależności od `libc`, bez `SIGILL`).
+- **Sieć, NTP i HTTPS:**
+  - Wi-Fi zapisane przez natywne *Settings → Wi-Fi Networks* (zaszyfrowane `/var/local/system/wifid.conf`); `USBNetwork` pozostaje USB-only (`USE_WIFI="false"`).
+  - `dashboard/run.sh` uruchamia w tle `ntpdate -u -t 5 pool.ntp.org 0.pl.pool.ntp.org ntp-g7g.amazon.com`, gdy zegar ma rok `< 2025`.
+  - Aplikacja Go używa własnego `crypto/tls` (TLS 1.2+) i `/mnt/us/apps/certs/cacert.pem`.
+- **Tryb trwały:** domyślne `-duration 0` utrzymuje aplikację na ekranie do otrzymania `SIGINT`/`SIGTERM`/`SIGHUP`. Preferowany renderer to `/var/local/kmc/bin/fbink` (z fallbackiem do `/tmp/fbink` i `eips`).
+- **Uruchamianie (`dashboard/run.sh`):** blokuje wygaszacz (`lipc-set-prop com.lab126.powerd preventScreenSaver 1`), zatrzymuje `lab126_gui`, kopiuje binarkę (oraz `fbink`, jeśli brak `/var/local/kmc/bin/fbink`) do `/tmp/`, przekazuje `SIGTERM` do procesu potomnego i w `trap` przywraca `lab126_gui` oraz `preventScreenSaver 0`.
+- **Autostart przy bootowaniu (`dashboard/kindle-dashboard.conf` → `/etc/upstart/kindle-dashboard.conf`, rootfs `ro`):**
+  - Startuje na `started lab126_gui` i odczekuje `sleep 12` (aż ustabilizują się `usbnet`/`sshd`, `powerd`, Wi-Fi i `/mnt/us`).
+  - Uruchamia się **raz na boot** (flaga `/tmp/dashboard_autostart_done`), więc powrót do natywnego UI nie powoduje pętli restartów.
+  - Log działania trafia do `/tmp/kindle-dashboard.log`.
 
 ### Bezpieczne wyjście i odzyskiwanie kontroli
 
@@ -81,9 +85,9 @@ Dzięki aktywnemu `usbnet/auto` dostęp `root` po SSH przez USB działa niezale�
 
 - **Powrót do natywnego UI w bieżącej sesji:**
   ```sh
-  /sbin/initctl stop hello-kindle
+  /sbin/initctl stop kindle-dashboard
   ```
-  *(alternatywnie `killall hello-kindle` — `trap` w `run_hello.sh` przywróci `lab126_gui` i wygaszacz).*
+  *(alternatywnie `killall kindle-dashboard` — `trap` w `run.sh` przywróci `lab126_gui` i wygaszacz).*
 - **Pominięcie autostartu przy kolejnym boocie (kill-switch):**
   ```sh
   touch /mnt/us/STOP_APP
@@ -91,5 +95,5 @@ Dzięki aktywnemu `usbnet/auto` dostęp `root` po SSH przez USB działa niezale�
   *(ponowne włączenie: `rm /mnt/us/STOP_APP`).*
 - **Trwałe usunięcie autostartu:**
   ```sh
-  mntroot rw && rm -f /etc/upstart/hello-kindle.conf && mntroot ro
+  mntroot rw && rm -f /etc/upstart/kindle-dashboard.conf && mntroot ro
   ```

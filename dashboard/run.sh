@@ -3,9 +3,9 @@ set -u
 export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"
 
 DURATION="${1:-0s}"
-APP_DIR="/mnt/us/apps/hello"
-BIN_SRC="$APP_DIR/hello-kindle"
-BIN_RUN="/tmp/hello-kindle"
+APP_DIR="/mnt/us/apps/dashboard"
+BIN_SRC="$APP_DIR/kindle-dashboard"
+BIN_RUN="/tmp/kindle-dashboard"
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "ERROR: missing $BIN_SRC" >&2

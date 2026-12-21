@@ -141,7 +141,7 @@ func fetchWeather(client *http.Client, url string) (*openMeteoResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "hello-kindle/1.0")
+	req.Header.Set("User-Agent", "kindle-dashboard/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -222,7 +222,7 @@ func main() {
 	flag.Parse()
 
 	client, caStatus := buildHTTPClient(*caFile)
-	fmt.Printf("starting hello-kindle (city=%s, ca=%s, interval=%s, retry=%s)\n", *city, caStatus, interval.String(), retryInterval.String())
+	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, interval=%s, retry=%s)\n", *city, caStatus, interval.String(), retryInterval.String())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
