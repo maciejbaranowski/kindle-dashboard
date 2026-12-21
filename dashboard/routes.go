@@ -23,8 +23,10 @@ type RouteDestination struct {
 	Lon  float64 `json:"lon"`
 }
 
-// RoutesConfig holds the private TomTom API key, origin, and destinations (kept outside git).
+// RoutesConfig holds private API key, MPK stop settings, origin, and destinations (kept outside git).
 type RoutesConfig struct {
+	MPKStopCode  string             `json:"mpk_stop_code"`
+	MPKStopLabel string             `json:"mpk_stop_label"`
 	APIKey       string             `json:"api_key"`
 	OriginLat    float64            `json:"origin_lat"`
 	OriginLon    float64            `json:"origin_lon"`
@@ -61,6 +63,8 @@ func loadRoutesConfig(path string) (*RoutesConfig, error) {
 		return nil, err
 	}
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.MPKStopCode = strings.TrimSpace(cfg.MPKStopCode)
+	cfg.MPKStopLabel = strings.TrimSpace(cfg.MPKStopLabel)
 	if len(cfg.Destinations) > maxDisplayedRoutes {
 		cfg.Destinations = cfg.Destinations[:maxDisplayedRoutes]
 	}

@@ -1,4 +1,6 @@
 {
+  "mpk_stop_code": "00000",
+  "mpk_stop_label": "PRZYSTANEK · KIERUNEK",
   "api_key": "PUT_TOMTOM_API_KEY_HERE",
   "origin_lat": 51.1079,
   "origin_lon": 17.0385,

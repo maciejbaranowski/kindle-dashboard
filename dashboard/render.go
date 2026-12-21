@@ -497,7 +497,7 @@ func truncateToWidth(face font.Face, s string, maxPx int) string {
 	return s
 }
 
-func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, tramErr error, feedDate string) error {
+func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, stopLabel string, rows []TramRow, tramErr error, feedDate string) error {
 	black := color.Gray{Y: 0}
 	dark := color.Gray{Y: 45}
 	mid := color.Gray{Y: 95}
@@ -540,7 +540,10 @@ func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, t
 	defer timeFace.Close()
 
 	// Header row
-	drawTextLeft(img, hdrFace, mid, tramFrameX0+18, fy0+22, "KĘPIŃSKA · KIER. CENTRUM")
+	if stopLabel == "" {
+		stopLabel = "TRAMWAJE · MPK"
+	}
+	drawTextLeft(img, hdrFace, mid, tramFrameX0+18, fy0+22, stopLabel)
 	statusLabel := "rozkład"
 	if len(feedDate) == 8 {
 		statusLabel = fmt.Sprintf("rozkład · %s.%s", feedDate[6:8], feedDate[4:6])
@@ -587,10 +590,10 @@ func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, t
 	return nil
 }
 
-func renderTramBandImage(fs *fontSet, rows []TramRow, tramErr error, feedDate string) (*image.Gray, error) {
+func renderTramBandImage(fs *fontSet, stopLabel string, rows []TramRow, tramErr error, feedDate string) (*image.Gray, error) {
 	img := image.NewGray(image.Rect(0, 0, screenWidth, tramBandH))
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
-	if err := drawTramCardOn(img, 0, fs, rows, tramErr, feedDate); err != nil {
+	if err := drawTramCardOn(img, 0, fs, stopLabel, rows, tramErr, feedDate); err != nil {
 		return nil, err
 	}
 	return img, nil
@@ -826,12 +829,12 @@ func renderControlsBandImage(fs *fontSet, paused, refreshing bool, statusNote st
 	return img, nil
 }
 
-func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, rows []TramRow, tErr error, feedDate string, routes []RouteResult, routesCfgErr string, routesAt string, paused, refreshing bool, ctrlNote string) (*image.Gray, error) {
+func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, stopLabel string, rows []TramRow, tErr error, feedDate string, routes []RouteResult, routesCfgErr string, routesAt string, paused, refreshing bool, ctrlNote string) (*image.Gray, error) {
 	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := drawTramCardOn(img, tramBandY, fs, rows, tErr, feedDate); err != nil {
+	if err := drawTramCardOn(img, tramBandY, fs, stopLabel, rows, tErr, feedDate); err != nil {
 		return nil, err
 	}
 	if err := drawRoutesCardOn(img, routesBandY, fs, routes, routesCfgErr, routesAt); err != nil {

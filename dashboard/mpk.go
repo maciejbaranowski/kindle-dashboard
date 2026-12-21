@@ -17,15 +17,14 @@ import (
 )
 
 const (
-	mpkTargetStopCode = "23018" // Kępińska (kierunek Centrum, NIE Poświętne)
-	cuiGTFSListURL    = "https://api.open-data.cui.wroclaw.pl/od2/6/"
-	cuiFileMetaFmt    = "https://api.open-data.cui.wroclaw.pl/od2-files/%d/"
-	defaultMPKCache   = "/mnt/us/apps/dashboard/kepinska_cache.json"
+	cuiGTFSListURL  = "https://api.open-data.cui.wroclaw.pl/od2/6/"
+	cuiFileMetaFmt  = "https://api.open-data.cui.wroclaw.pl/od2-files/%d/"
+	defaultMPKCache = "/mnt/us/apps/dashboard/mpk_cache.json"
 )
 
 var gtfsDateRe = regexp.MustCompile(`(\d{2})(\d{2})(\d{4})`)
 
-// ScheduledDeparture represents a single tram departure at Kępińska 23018.
+// ScheduledDeparture represents a single tram departure at the configured stop.
 type ScheduledDeparture struct {
 	Minutes  int    `json:"m"` // minutes since midnight (may exceed 1440 for >24:00 GTFS times)
 	TimeText string `json:"t"` // HH:MM
@@ -33,8 +32,9 @@ type ScheduledDeparture struct {
 	Headsign string `json:"h"`
 }
 
-// MPKCache holds filtered daily tram departures for Kępińska 23018 (small JSON on disk).
+// MPKCache holds filtered daily tram departures for the configured stop (small JSON on disk).
 type MPKCache struct {
+	StopCode   string               `json:"stop_code"`
 	FeedDate   string               `json:"feed_date"` // YYYYMMDD
 	SourceName string               `json:"source_name"`
 	Lines      []string             `json:"lines"`
@@ -254,7 +254,7 @@ func parseGTFSForStop(zipPath, stopCode string, now time.Time) (*MPKCache, error
 	today := now.Format("20060102")
 	weekdayCol := strings.ToLower(now.Weekday().String())
 
-	// 1. Find stop_id(s) for stop_code == 23018
+	// 1. Find stop_id(s) for configured stop_code
 	targetStops := map[string]bool{}
 	if r, hdr, rc, err := openZipCSV(zf, "stops.txt"); err == nil {
 		iID, iCode := colIdx(hdr, "stop_id"), colIdx(hdr, "stop_code")
@@ -407,21 +407,22 @@ func parseGTFSForStop(zipPath, stopCode string, now time.Time) (*MPKCache, error
 	sort.Strings(lines)
 
 	return &MPKCache{
+		StopCode:   stopCode,
 		FeedDate:   today,
 		Lines:      lines,
 		Departures: deps,
 	}, nil
 }
 
-func ensureMPKSchedule(client *http.Client, cachePath string, now time.Time) (*MPKCache, error) {
+func ensureMPKSchedule(client *http.Client, cachePath, stopCode string, now time.Time) (*MPKCache, error) {
 	today := now.Format("20060102")
-	if c, err := loadMPKCache(cachePath); err == nil && c.FeedDate == today {
+	if c, err := loadMPKCache(cachePath); err == nil && c.FeedDate == today && c.StopCode == stopCode {
 		return c, nil
 	}
 
 	dlURL, name, err := pickGTFSDownloadURL(client, today)
 	if err != nil {
-		if c, cErr := loadMPKCache(cachePath); cErr == nil {
+		if c, cErr := loadMPKCache(cachePath); cErr == nil && c.StopCode == stopCode {
 			return c, nil
 		}
 		return nil, err
@@ -429,13 +430,13 @@ func ensureMPKSchedule(client *http.Client, cachePath string, now time.Time) (*M
 	tempZip := filepath.Join(os.TempDir(), "gtfs_wroclaw.zip")
 	defer os.Remove(tempZip)
 	if err := downloadFile(client, dlURL, tempZip); err != nil {
-		if c, cErr := loadMPKCache(cachePath); cErr == nil {
+		if c, cErr := loadMPKCache(cachePath); cErr == nil && c.StopCode == stopCode {
 			return c, nil
 		}
 		return nil, err
 	}
 
-	c, err := parseGTFSForStop(tempZip, mpkTargetStopCode, now)
+	c, err := parseGTFSForStop(tempZip, stopCode, now)
 	if err != nil {
 		return nil, err
 	}

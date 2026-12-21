@@ -122,7 +122,7 @@ func main() {
 	apiURL := flag.String("url", defaultWeatherURL, "Open-Meteo HTTPS JSON endpoint")
 	city := flag.String("city", "Wrocław", "city label shown on weather card")
 	caFile := flag.String("ca", defaultCAFile, "path to PEM CA bundle for TLS verification")
-	mpkCachePath := flag.String("mpk-cache", defaultMPKCache, "path to filtered GTFS cache JSON for Kępińska 23018")
+	mpkCachePath := flag.String("mpk-cache", defaultMPKCache, "path to filtered GTFS cache JSON for the configured MPK stop")
 	routesCfgPath := flag.String("routes-config", defaultRoutesConfigPath, "path to TomTom routes JSON config (kept outside git)")
 	touchDev := flag.String("touch", "/dev/input/event1", "evdev touch device path")
 	interval := flag.Duration("interval", 30*time.Minute, "automatic weather refresh interval")
@@ -174,6 +174,7 @@ func main() {
 	var lastTramErr error
 	lastTramSig := ""
 	lastFeedDate := ""
+	lastStopLabel := ""
 
 	var lastRoutes []RouteResult
 	lastRoutesCfgErr := ""
@@ -204,7 +205,7 @@ func main() {
 		if *dryRun {
 			return
 		}
-		img, rerr := renderTramBandImage(fonts, lastTramRows, lastTramErr, lastFeedDate)
+		img, rerr := renderTramBandImage(fonts, lastStopLabel, lastTramRows, lastTramErr, lastFeedDate)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "tram render error: %v\n", rerr)
 			return
@@ -258,7 +259,7 @@ func main() {
 		img, rerr := renderFullDashboardImage(
 			fonts,
 			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt,
-			lastTramRows, lastTramErr, lastFeedDate,
+			lastStopLabel, lastTramRows, lastTramErr, lastFeedDate,
 			lastRoutes, lastRoutesCfgErr, lastRoutesAt,
 			paused, false, "",
 		)
@@ -303,12 +304,21 @@ func main() {
 		return *interval
 	}
 
-	// Daily GTFS schedule check only (zero network if FeedDate == today).
+	// Daily GTFS schedule check only (zero network if FeedDate == today and StopCode matches).
 	updateMPK := func(reason string) (changed bool) {
 		nowLocal := time.Now().In(loc)
+		cfg, cfgErr := loadRoutesConfig(*routesCfgPath)
+		if cfgErr != nil || cfg.MPKStopCode == "" {
+			lastTramRows = nil
+			lastTramErr = fmt.Errorf("brak mpk_stop_code w routes.json")
+			lastStopLabel = "TRAMWAJE · MPK"
+			fmt.Printf("[%s] mpk(%s): missing mpk_stop_code in routes.json\n", nowLocal.Format("15:04:05"), reason)
+			return lastTramSig != "NOCFG"
+		}
+		lastStopLabel = cfg.MPKStopLabel
 		today := nowLocal.Format("20060102")
-		if mpkCache == nil || mpkCache.FeedDate != today {
-			c, err := ensureMPKSchedule(client, *mpkCachePath, nowLocal)
+		if mpkCache == nil || mpkCache.FeedDate != today || mpkCache.StopCode != cfg.MPKStopCode {
+			c, err := ensureMPKSchedule(client, *mpkCachePath, cfg.MPKStopCode, nowLocal)
 			if err != nil {
 				lastTramErr = err
 				fmt.Printf("[%s] mpk(%s) schedule error: %v\n", nowLocal.Format("15:04:05"), reason, err)
@@ -316,8 +326,8 @@ func main() {
 			}
 			mpkCache = c
 			lastFeedDate = c.FeedDate
-			fmt.Printf("[%s] mpk(%s) schedule loaded: feed=%s src=%s lines=%v deps=%d\n",
-				nowLocal.Format("15:04:05"), reason, c.FeedDate, c.SourceName, c.Lines, len(c.Departures))
+			fmt.Printf("[%s] mpk(%s) schedule loaded: stop=%s feed=%s src=%s lines=%v deps=%d\n",
+				nowLocal.Format("15:04:05"), reason, c.StopCode, c.FeedDate, c.SourceName, c.Lines, len(c.Departures))
 		}
 
 		lastTramErr = nil
