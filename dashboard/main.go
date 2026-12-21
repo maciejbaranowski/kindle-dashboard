@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -12,10 +13,11 @@ import (
 )
 
 const (
-	weatherPNGPath = "/tmp/dashboard_weather.png"
-	tramPNGPath    = "/tmp/dashboard_tram.png"
-	routesPNGPath  = "/tmp/dashboard_routes.png"
-	fullPNGPath    = "/tmp/dashboard_full.png"
+	weatherPNGPath  = "/tmp/dashboard_weather.png"
+	tramPNGPath     = "/tmp/dashboard_tram.png"
+	routesPNGPath   = "/tmp/dashboard_routes.png"
+	controlsPNGPath = "/tmp/dashboard_controls.png"
+	fullPNGPath     = "/tmp/dashboard_full.png"
 )
 
 var fbinkCandidates = []string{
@@ -62,6 +64,60 @@ func loadLocalTZ() *time.Location {
 	return loc
 }
 
+func setWiFiEnabled(enable bool) {
+	val := "0"
+	if enable {
+		val = "1"
+	}
+	lipc, err := exec.LookPath("lipc-set-prop")
+	if err != nil {
+		fmt.Printf("wifi control skipped (lipc-set-prop not found, want=%s)\n", val)
+		return
+	}
+	if err := exec.Command(lipc, "com.lab126.cmd", "wirelessEnable", val).Run(); err != nil {
+		fmt.Printf("wifi control error (want=%s): %v\n", val, err)
+		return
+	}
+	fmt.Printf("wifi wirelessEnable=%s\n", val)
+}
+
+func waitForWiFiIP(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		iface, err := net.InterfaceByName("wlan0")
+		if err == nil && iface.Flags&net.FlagUp != 0 {
+			addrs, err := iface.Addrs()
+			if err == nil {
+				for _, a := range addrs {
+					if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+						return true
+					}
+				}
+			}
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+	return false
+}
+
+func syncTimeIfNeeded() {
+	if time.Now().Year() >= 2025 {
+		return
+	}
+	if ntpdate, err := exec.LookPath("ntpdate"); err == nil {
+		_ = exec.Command(ntpdate, "-u", "-t", "5", "pool.ntp.org", "0.pl.pool.ntp.org", "ntp-g7g.amazon.com").Run()
+	}
+}
+
+func stopAndDrain(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
 func main() {
 	apiURL := flag.String("url", defaultWeatherURL, "Open-Meteo HTTPS JSON endpoint")
 	city := flag.String("city", "Wrocław", "city label shown on weather card")
@@ -98,7 +154,7 @@ func main() {
 		if dev, terr := startTouchListener(*touchDev, tapCh); terr != nil {
 			fmt.Printf("touch disabled: %v\n", terr)
 		} else {
-			fmt.Printf("touch enabled on %s (refresh hitbox: %+v)\n", dev, refreshButtonHitBox)
+			fmt.Printf("touch enabled on %s (refresh=%+v, power=%+v)\n", dev, controlRefreshHitBox, controlPowerHitBox)
 		}
 	}
 
@@ -123,11 +179,14 @@ func main() {
 	lastRoutesCfgErr := ""
 	lastRoutesAt := ""
 
-	drawWeatherBand := func(refreshing bool) {
+	paused := false
+	pausedNote := "TRYB OSZCZĘDNY\nWi-Fi wyłączone\nDotknij „Wznów”"
+
+	drawWeatherBand := func() {
 		if *dryRun {
 			return
 		}
-		img, rerr := renderWeatherImage(fonts, lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, refreshing, false)
+		img, rerr := renderWeatherImage(fonts, lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, false)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "weather render error: %v\n", rerr)
 			return
@@ -177,12 +236,31 @@ func main() {
 		}
 	}
 
+	drawControlsBand := func(isPaused, isRefreshing bool, note string) {
+		if *dryRun {
+			return
+		}
+		img, rerr := renderControlsBandImage(fonts, isPaused, isRefreshing, note)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "controls render error: %v\n", rerr)
+			return
+		}
+		if serr := savePNG(controlsPNGPath, img); serr != nil {
+			fmt.Fprintf(os.Stderr, "controls save error: %v\n", serr)
+			return
+		}
+		if _, derr := drawPNGAt(controlsPNGPath, controlsBandY, false); derr != nil {
+			fmt.Fprintf(os.Stderr, "controls draw error: %v\n", derr)
+		}
+	}
+
 	drawFull := func(fullClear bool) {
 		img, rerr := renderFullDashboardImage(
 			fonts,
-			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, false,
+			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt,
 			lastTramRows, lastTramErr, lastFeedDate,
 			lastRoutes, lastRoutesCfgErr, lastRoutesAt,
+			paused, false, "",
 		)
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "full render error: %v\n", rerr)
@@ -225,6 +303,7 @@ func main() {
 		return *interval
 	}
 
+	// Daily GTFS schedule check only (zero network if FeedDate == today).
 	updateMPK := func(reason string) (changed bool) {
 		nowLocal := time.Now().In(loc)
 		today := nowLocal.Format("20060102")
@@ -316,17 +395,29 @@ func main() {
 	defer weatherTimer.Stop()
 	routesTimer := time.NewTimer(nextRoutesWait)
 	defer routesTimer.Stop()
-	ticker := time.NewTicker(*clockTick)
-	defer ticker.Stop()
+	tickTimer := time.NewTimer(*clockTick)
+	defer tickTimer.Stop()
 
 	resetTimer := func(t *time.Timer, d time.Duration) {
-		if !t.Stop() {
-			select {
-			case <-t.C:
-			default:
-			}
-		}
+		stopAndDrain(t)
 		t.Reset(d)
+	}
+
+	refreshWeatherAndRoutes := func(reason string) {
+		drawControlsBand(false, true, "Odświeżam pogodę\ni ruch drogowy...")
+		nextWeatherWait = doFetchWeather(reason)
+		drawWeatherBand()
+		resetTimer(weatherTimer, nextWeatherWait)
+
+		nextRoutesWait = doFetchRoutes(reason)
+		drawRoutesBand()
+		resetTimer(routesTimer, nextRoutesWait)
+
+		// Advance displayed tram rows strictly from local daily cache (no forced GTFS redownload)
+		if updateMPK(reason) {
+			drawTramBand()
+		}
+		drawControlsBand(false, false, "")
 	}
 
 	for {
@@ -338,34 +429,57 @@ func main() {
 			fmt.Println("duration reached, exiting cleanly")
 			return
 		case tap := <-tapCh:
-			if refreshButtonHitBox.Contains(tap.X, tap.Y) {
-				fmt.Printf("[%s] tap (%d,%d) -> refresh button\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
-				drawWeatherBand(true)
-				nextWeatherWait = doFetchWeather("touch")
-				drawWeatherBand(false)
-				resetTimer(weatherTimer, nextWeatherWait)
-
-				if updateMPK("touch") {
-					drawTramBand()
+			if controlPowerHitBox.Contains(tap.X, tap.Y) {
+				if !paused {
+					paused = true
+					stopAndDrain(weatherTimer)
+					stopAndDrain(routesTimer)
+					stopAndDrain(tickTimer)
+					fmt.Printf("[%s] tap (%d,%d) -> PAUSE (stopping timers, Wi-Fi OFF)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
+					setWiFiEnabled(false)
+					drawControlsBand(true, false, pausedNote)
+				} else {
+					paused = false
+					fmt.Printf("[%s] tap (%d,%d) -> RESUME (Wi-Fi ON, restoring schedule)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
+					drawControlsBand(false, true, "Łączenie z Wi-Fi...\nProszę czekać")
+					setWiFiEnabled(true)
+					if waitForWiFiIP(25 * time.Second) {
+						fmt.Printf("[%s] wlan0 ready\n", time.Now().In(loc).Format("15:04:05"))
+						syncTimeIfNeeded()
+					} else {
+						fmt.Printf("[%s] wlan0 wait timeout (will retry)\n", time.Now().In(loc).Format("15:04:05"))
+					}
+					refreshWeatherAndRoutes("resume")
+					resetTimer(tickTimer, *clockTick)
 				}
-
-				nextRoutesWait = doFetchRoutes("touch")
-				drawRoutesBand()
-				resetTimer(routesTimer, nextRoutesWait)
+			} else if controlRefreshHitBox.Contains(tap.X, tap.Y) {
+				if paused {
+					fmt.Printf("[%s] tap (%d,%d) -> refresh ignored (paused)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
+				} else {
+					fmt.Printf("[%s] tap (%d,%d) -> refresh (weather + routes)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
+					refreshWeatherAndRoutes("touch")
+				}
 			} else {
 				fmt.Printf("[%s] tap (%d,%d)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
 			}
 		case <-weatherTimer.C:
-			nextWeatherWait = doFetchWeather("timer")
-			drawWeatherBand(false)
-			resetTimer(weatherTimer, nextWeatherWait)
+			if !paused {
+				nextWeatherWait = doFetchWeather("timer")
+				drawWeatherBand()
+				resetTimer(weatherTimer, nextWeatherWait)
+			}
 		case <-routesTimer.C:
-			nextRoutesWait = doFetchRoutes("timer")
-			drawRoutesBand()
-			resetTimer(routesTimer, nextRoutesWait)
-		case <-ticker.C:
-			if updateMPK("tick") {
-				drawTramBand()
+			if !paused {
+				nextRoutesWait = doFetchRoutes("timer")
+				drawRoutesBand()
+				resetTimer(routesTimer, nextRoutesWait)
+			}
+		case <-tickTimer.C:
+			if !paused {
+				if updateMPK("tick") {
+					drawTramBand()
+				}
+				resetTimer(tickTimer, *clockTick)
 			}
 		}
 	}

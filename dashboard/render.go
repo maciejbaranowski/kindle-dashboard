@@ -17,14 +17,16 @@ import (
 )
 
 const (
-	screenWidth  = 600
-	screenHeight = 800
-	weatherBandH = 160 // top 20% of 800px screen
-	tramBandY    = 160 // next 20% directly below weather (y=160..320)
-	tramBandH    = 160
-	routesBandY  = 320 // next 20% directly below trams (y=320..480)
-	routesBandH  = 160
-	dpi          = 167 // Kindle 7 (KT2) panel DPI
+	screenWidth    = 600
+	screenHeight   = 800
+	weatherBandH   = 160 // top 20% of 800px screen
+	tramBandY      = 160 // next 20% directly below weather (y=160..320)
+	tramBandH      = 160
+	routesBandY    = 320 // next 20% directly below trams (y=320..480)
+	routesBandH    = 160
+	controlsBandY  = 640 // bottom 20% reserved for control buttons (y=640..800)
+	controlsBandH  = 160
+	dpi            = 167 // Kindle 7 (KT2) panel DPI
 
 	// Outer delicate weather frame inside top 20%
 	frameX0 = 12
@@ -44,20 +46,35 @@ const (
 	routesFrameX1 = screenWidth - 13
 	routesFrameY1 = routesBandH - 13
 
-	// Visual square refresh icon button (half the width of the old 106px pill)
-	refreshBtnX0 = 520
-	refreshBtnY0 = 24
-	refreshBtnX1 = 572
-	refreshBtnY1 = 76
+	// Outer delicate controls frame inside bottom 20% (y=640..800)
+	ctrlFrameX0 = 12
+	ctrlFrameY0 = 0
+	ctrlFrameX1 = screenWidth - 13
+	ctrlFrameY1 = controlsBandH - 13
+
+	// 4-slot grid inside controls frame (currently 2 active buttons + 2 reserved slots)
+	ctrlBtnY0 = 20
+	ctrlBtnY1 = 126
+	ctrlBtnW  = 126
+	ctrlBtnG  = 12
+	ctrlBtnX0 = 30 // slots: [30..156], [168..294], [306..432], [444..570]
 )
 
-// refreshButtonHitBox adds finger padding around the 52x52 square button for comfortable IR touch.
-var refreshButtonHitBox = Rect{
-	X0: 500,
-	Y0: 12,
-	X1: 588,
-	Y1: 92,
-}
+// Full-screen (600x800) hit-boxes for the bottom control buttons.
+var (
+	controlRefreshHitBox = Rect{
+		X0: 12,
+		Y0: controlsBandY,
+		X1: ctrlBtnX0 + ctrlBtnW + ctrlBtnG/2,
+		Y1: screenHeight - 1,
+	}
+	controlPowerHitBox = Rect{
+		X0: ctrlBtnX0 + ctrlBtnW + ctrlBtnG/2 + 1,
+		Y0: controlsBandY,
+		X1: ctrlBtnX0 + 2*ctrlBtnW + ctrlBtnG + ctrlBtnG/2,
+		Y1: screenHeight - 1,
+	}
+)
 
 var regularFontCandidates = []string{
 	"/usr/java/lib/fonts/Helvetica_LT_65_Medium.ttf",
@@ -328,22 +345,23 @@ func drawRefreshIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.G
 	drawHead(155)
 }
 
-func drawRefreshButton(img *image.Gray, _ *fontSet, busy bool) error {
-	cx := float64(refreshBtnX0+refreshBtnX1) / 2.0
-	cy := float64(refreshBtnY0+refreshBtnY1) / 2.0
-
-	if busy {
-		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, color.Gray{Y: 35})
-		drawRefreshIcon(img, cx, cy, 13.0, 2.8, color.Gray{Y: 255})
-	} else {
-		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, color.Gray{Y: 250})
-		drawRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, 1, color.Gray{Y: 95})
-		drawRefreshIcon(img, cx, cy, 13.0, 2.8, color.Gray{Y: 25})
+func drawPowerIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.Gray) {
+	// Classic power icon: open circle (gap at top) + vertical stem
+	drawAntiAliasedArc(img, cx, cy, radius, stroke, -50, 230, fg)
+	halfStroke := stroke / 2
+	stemTop := cy - radius - 2.5
+	stemBot := cy - 1.5
+	for y := int(math.Floor(stemTop)) - 1; y <= int(math.Ceil(stemBot))+1; y++ {
+		for x := int(math.Floor(cx-halfStroke)) - 1; x <= int(math.Ceil(cx+halfStroke))+1; x++ {
+			d := distToSegment(float64(x), float64(y), cx, stemTop, cx, stemBot)
+			if d <= halfStroke+0.8 {
+				blendGray(img, x, y, fg, halfStroke+0.5-d)
+			}
+		}
 	}
-	return nil
 }
 
-func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn time.Duration, checkedAt string, refreshing bool, fullScreen bool) (*image.Gray, error) {
+func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn time.Duration, checkedAt string, fullScreen bool) (*image.Gray, error) {
 	h := weatherBandH
 	if fullScreen {
 		h = screenHeight
@@ -359,10 +377,6 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 	dividerCol := color.Gray{Y: 185}
 
 	drawRoundedRect(img, frameX0, frameY0, frameX1, frameY1, 12, 2, borderCol)
-
-	if err := drawRefreshButton(img, fs, refreshing); err != nil {
-		return nil, err
-	}
 
 	if fetchErr != nil || w == nil {
 		titleFace, err := newFace(fs.bold, 10.5)
@@ -412,7 +426,7 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 	}
 	defer metaFace.Close()
 
-	descFace, err := newFace(fs.bold, 9.8)
+	descFace, err := newFace(fs.bold, 10.2)
 	if err != nil {
 		return nil, err
 	}
@@ -432,15 +446,13 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 		drawTextCentered(img, metaFace, mid, leftCenter, 130, fmt.Sprintf("dane z %s", w.UpdatedAtText))
 	}
 
-	// Right column: condition (fits left of refresh button), then details below button row
-	rightX := dividerX + 20
-	descSize := 9.8
-	if len([]rune(w.Description)) > 17 {
-		descSize = 7.9
-	} else if len([]rune(w.Description)) > 13 {
+	// Right column: full width available now that controls live in the bottom bar
+	rightX := dividerX + 22
+	descSize := 10.2
+	if len([]rune(w.Description)) > 20 {
 		descSize = 8.8
 	}
-	if descSize != 9.8 {
+	if descSize != 10.2 {
 		smallDesc, sErr := newFace(fs.bold, descSize)
 		if sErr == nil {
 			defer smallDesc.Close()
@@ -456,9 +468,8 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 	drawTextLeft(img, detailFace, dark, rightX, 104, fmt.Sprintf("Wiatr:  %d m/s", w.WindMS))
 	drawTextLeft(img, detailFace, dark, rightX, 130, fmt.Sprintf("Szansa opadów (2h):  %d%%", w.RainChance2h))
 
-	// Tiny last-check timestamp right below the refresh button for clear on-demand verification
 	if checkedAt != "" {
-		drawTextRight(img, metaFace, muted, refreshBtnX1, 130, checkedAt)
+		drawTextRight(img, metaFace, muted, frameX1-18, 42, checkedAt)
 	}
 
 	return img, nil
@@ -719,8 +730,104 @@ func renderRoutesBandImage(fs *fontSet, results []RouteResult, cfgErr string, ch
 	return img, nil
 }
 
-func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, feedDate string, routes []RouteResult, routesCfgErr string, routesAt string) (*image.Gray, error) {
-	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, refreshing, true)
+func drawControlsCardOn(img *image.Gray, offsetY int, fs *fontSet, paused, refreshing bool, statusNote string) error {
+	fy0 := offsetY + ctrlFrameY0
+	fy1 := offsetY + ctrlFrameY1
+	drawRoundedRect(img, ctrlFrameX0, fy0, ctrlFrameX1, fy1, 12, 2, color.Gray{Y: 90})
+
+	labelFace, err := newFace(fs.bold, 6.8)
+	if err != nil {
+		return err
+	}
+	defer labelFace.Close()
+
+	noteFace, err := newFace(fs.regular, 6.5)
+	if err != nil {
+		return err
+	}
+	defer noteFace.Close()
+
+	noteBoldFace, err := newFace(fs.bold, 6.8)
+	if err != nil {
+		return err
+	}
+	defer noteBoldFace.Close()
+
+	by0 := offsetY + ctrlBtnY0
+	by1 := offsetY + ctrlBtnY1
+	iconCY := float64(by0) + 41.0
+	labelY := by1 - 18
+
+	// Slot 1: Refresh button (weather + traffic routes; GTFS schedule remains daily)
+	rX0 := ctrlBtnX0
+	rX1 := rX0 + ctrlBtnW
+	rCX := float64(rX0+rX1) / 2.0
+	if refreshing {
+		fillRoundedRect(img, rX0, by0, rX1, by1, 12, color.Gray{Y: 30})
+		drawRefreshIcon(img, rCX, iconCY, 18.0, 3.2, color.Gray{Y: 255})
+		drawTextCentered(img, labelFace, color.Gray{Y: 255}, int(rCX), labelY, "Ładuję...")
+	} else if paused {
+		fillRoundedRect(img, rX0, by0, rX1, by1, 12, color.Gray{Y: 248})
+		drawRoundedRect(img, rX0, by0, rX1, by1, 12, 1, color.Gray{Y: 190})
+		drawRefreshIcon(img, rCX, iconCY, 18.0, 3.0, color.Gray{Y: 175})
+		drawTextCentered(img, labelFace, color.Gray{Y: 165}, int(rCX), labelY, "Odśwież")
+	} else {
+		fillRoundedRect(img, rX0, by0, rX1, by1, 12, color.Gray{Y: 250})
+		drawRoundedRect(img, rX0, by0, rX1, by1, 12, 2, color.Gray{Y: 60})
+		drawRefreshIcon(img, rCX, iconCY, 18.0, 3.2, color.Gray{Y: 20})
+		drawTextCentered(img, labelFace, color.Gray{Y: 20}, int(rCX), labelY, "Odśwież")
+	}
+
+	// Slot 2: Power / Pause toggle (turns off Wi-Fi & stops all timers when paused)
+	pX0 := rX1 + ctrlBtnG
+	pX1 := pX0 + ctrlBtnW
+	pCX := float64(pX0+pX1) / 2.0
+	if paused {
+		fillRoundedRect(img, pX0, by0, pX1, by1, 12, color.Gray{Y: 30})
+		drawPowerIcon(img, pCX, iconCY, 17.5, 3.2, color.Gray{Y: 255})
+		drawTextCentered(img, labelFace, color.Gray{Y: 255}, int(pCX), labelY, "Wznów")
+	} else {
+		fillRoundedRect(img, pX0, by0, pX1, by1, 12, color.Gray{Y: 250})
+		drawRoundedRect(img, pX0, by0, pX1, by1, 12, 2, color.Gray{Y: 60})
+		drawPowerIcon(img, pCX, iconCY, 17.5, 3.2, color.Gray{Y: 20})
+		drawTextCentered(img, labelFace, color.Gray{Y: 20}, int(pCX), labelY, "Wstrzymaj")
+	}
+
+	// Slots 3–4: Reserved space for future buttons (or compact status note when paused/reconnecting)
+	s3X0 := pX1 + ctrlBtnG
+	s4X1 := s3X0 + 2*ctrlBtnW + ctrlBtnG
+	if statusNote != "" {
+		fillRoundedRect(img, s3X0, by0, s4X1, by1, 12, color.Gray{Y: 245})
+		drawRoundedRect(img, s3X0, by0, s4X1, by1, 12, 1, color.Gray{Y: 185})
+		midX := (s3X0 + s4X1) / 2
+		lines := strings.Split(statusNote, "\n")
+		if len(lines) == 1 {
+			drawTextCentered(img, noteBoldFace, color.Gray{Y: 50}, midX, (by0+by1)/2+5, lines[0])
+		} else {
+			drawTextCentered(img, noteBoldFace, color.Gray{Y: 35}, midX, by0+42, lines[0])
+			drawTextCentered(img, noteFace, color.Gray{Y: 90}, midX, by0+68, lines[1])
+			if len(lines) > 2 {
+				drawTextCentered(img, noteFace, color.Gray{Y: 110}, midX, by0+90, lines[2])
+			}
+		}
+	} else {
+		drawRoundedRect(img, s3X0, by0, s3X0+ctrlBtnW, by1, 12, 1, color.Gray{Y: 215})
+		drawRoundedRect(img, s3X0+ctrlBtnW+ctrlBtnG, by0, s4X1, by1, 12, 1, color.Gray{Y: 215})
+	}
+	return nil
+}
+
+func renderControlsBandImage(fs *fontSet, paused, refreshing bool, statusNote string) (*image.Gray, error) {
+	img := image.NewGray(image.Rect(0, 0, screenWidth, controlsBandH))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
+	if err := drawControlsCardOn(img, 0, fs, paused, refreshing, statusNote); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, rows []TramRow, tErr error, feedDate string, routes []RouteResult, routesCfgErr string, routesAt string, paused, refreshing bool, ctrlNote string) (*image.Gray, error) {
+	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, true)
 	if err != nil {
 		return nil, err
 	}
@@ -728,6 +835,9 @@ func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryI
 		return nil, err
 	}
 	if err := drawRoutesCardOn(img, routesBandY, fs, routes, routesCfgErr, routesAt); err != nil {
+		return nil, err
+	}
+	if err := drawControlsCardOn(img, controlsBandY, fs, paused, refreshing, ctrlNote); err != nil {
 		return nil, err
 	}
 	return img, nil
