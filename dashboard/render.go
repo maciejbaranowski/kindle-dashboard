@@ -361,6 +361,52 @@ func drawPowerIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.Gra
 	}
 }
 
+func formatWeatherDetailLines(w *WeatherSummary) (apparentLine, windLine, rainLine string) {
+	apparentLine = fmt.Sprintf("Odczuwalna: %d°C", w.ApparentC)
+	windLine = fmt.Sprintf("Wiatr: %d m/s", w.WindMS)
+	rainLine = fmt.Sprintf("Opady (2h): %d%%", w.RainChance2h)
+	if w.HideDailyMax {
+		return apparentLine, windLine, rainLine
+	}
+
+	if w.MaxApparentTime != "" {
+		apparentLine = fmt.Sprintf("Odczuwalna: %d°C (max %d°C o %s)", w.ApparentC, w.MaxApparentC, w.MaxApparentTime)
+	}
+	if w.MaxWindTime != "" {
+		windLine = fmt.Sprintf("Wiatr: %d m/s (max %d m/s o %s)", w.WindMS, w.MaxWindMS, w.MaxWindTime)
+	}
+	if w.MaxRainToday <= 0 {
+		rainLine = fmt.Sprintf("Opady (2h): %d%% (dziś bez opadów)", w.RainChance2h)
+	} else if w.MaxRainTodayTime != "" {
+		rainLine = fmt.Sprintf("Opady (2h): %d%% (max %d%% o %s)", w.RainChance2h, w.MaxRainToday, w.MaxRainTodayTime)
+	} else {
+		rainLine = fmt.Sprintf("Opady (2h): %d%% (max %d%%)", w.RainChance2h, w.MaxRainToday)
+	}
+	return apparentLine, windLine, rainLine
+}
+
+func fitUniformFace(f *opentype.Font, startPt, minPt float64, maxPx int, lines []string) (font.Face, error) {
+	for pt := startPt; pt >= minPt; pt -= 0.2 {
+		face, err := newFace(f, pt)
+		if err != nil {
+			return nil, err
+		}
+		d := &font.Drawer{Face: face}
+		fits := true
+		for _, s := range lines {
+			if d.MeasureString(s).Round() > maxPx {
+				fits = false
+				break
+			}
+		}
+		if fits || pt-0.2 < minPt {
+			return face, nil
+		}
+		face.Close()
+	}
+	return newFace(f, minPt)
+}
+
 func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn time.Duration, checkedAt string, fullScreen bool) (*image.Gray, error) {
 	h := weatherBandH
 	if fullScreen {
@@ -432,12 +478,6 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 	}
 	defer descFace.Close()
 
-	detailFace, err := newFace(fs.regular, 8.5)
-	if err != nil {
-		return nil, err
-	}
-	defer detailFace.Close()
-
 	// Left column
 	leftCenter := (frameX0 + dividerX) / 2
 	drawTextCentered(img, cityFace, mid, leftCenter, 42, strings.ToUpper(w.City))
@@ -447,7 +487,16 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 	}
 
 	// Right column: full width available now that controls live in the bottom bar
-	rightX := dividerX + 22
+	rightX := dividerX + 20
+	maxRightW := (frameX1 - 16) - rightX
+
+	apparentLine, windLine, rainLine := formatWeatherDetailLines(w)
+	detailFace, err := fitUniformFace(fs.regular, 8.0, 5.8, maxRightW, []string{apparentLine, windLine, rainLine})
+	if err != nil {
+		return nil, err
+	}
+	defer detailFace.Close()
+
 	descSize := 10.2
 	if len([]rune(w.Description)) > 20 {
 		descSize = 8.8
@@ -464,9 +513,9 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 		drawTextLeft(img, descFace, black, rightX, 46, w.Description)
 	}
 
-	drawTextLeft(img, detailFace, dark, rightX, 78, fmt.Sprintf("Odczuwalna:  %d°C", w.ApparentC))
-	drawTextLeft(img, detailFace, dark, rightX, 104, fmt.Sprintf("Wiatr:  %d m/s", w.WindMS))
-	drawTextLeft(img, detailFace, dark, rightX, 130, fmt.Sprintf("Szansa opadów (2h):  %d%%", w.RainChance2h))
+	drawTextLeft(img, detailFace, dark, rightX, 78, apparentLine)
+	drawTextLeft(img, detailFace, dark, rightX, 104, windLine)
+	drawTextLeft(img, detailFace, dark, rightX, 130, rainLine)
 
 	if checkedAt != "" {
 		drawTextRight(img, metaFace, muted, frameX1-18, 42, checkedAt)

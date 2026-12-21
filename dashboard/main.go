@@ -299,8 +299,15 @@ func main() {
 		lastWeather = w
 		lastWeatherErr = nil
 		lastWeatherAt = nowLocal.Format("15:04:05")
-		fmt.Printf("[%s] weather(%s): %dC (odcz. %dC) %s, wiatr %d m/s, opady2h %d%%\n",
-			lastWeatherAt, reason, w.TempC, w.ApparentC, w.Description, w.WindMS, w.RainChance2h)
+		if w.HideDailyMax {
+			fmt.Printf("[%s] weather(%s): %dC (odcz. %dC) %s, wiatr %d m/s, opady2h %d%% (max ukryte po 22:00)\n",
+				lastWeatherAt, reason, w.TempC, w.ApparentC, w.Description, w.WindMS, w.RainChance2h)
+		} else {
+			fmt.Printf("[%s] weather(%s): %dC (odcz. %dC, max %dC@%s) %s, wiatr %d m/s (max %d@%s), opady2h %d%% (max %d%%@%s)\n",
+				lastWeatherAt, reason, w.TempC, w.ApparentC, w.MaxApparentC, w.MaxApparentTime,
+				w.Description, w.WindMS, w.MaxWindMS, w.MaxWindTime,
+				w.RainChance2h, w.MaxRainToday, w.MaxRainTodayTime)
+		}
 		return *interval
 	}
 

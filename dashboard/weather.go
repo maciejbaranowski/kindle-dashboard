@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const defaultWeatherURL = "https://api.open-meteo.com/v1/forecast?latitude=51.1079&longitude=17.0385&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code&hourly=precipitation_probability&wind_speed_unit=ms&forecast_hours=4&timezone=Europe%2FWarsaw"
+const defaultWeatherURL = "https://api.open-meteo.com/v1/forecast?latitude=51.1079&longitude=17.0385&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code&hourly=precipitation_probability,apparent_temperature,wind_speed_10m&wind_speed_unit=ms&forecast_days=2&timezone=Europe%2FWarsaw"
 const defaultCAFile = "/mnt/us/apps/certs/cacert.pem"
 
 type openMeteoResponse struct {
@@ -25,21 +25,30 @@ type openMeteoResponse struct {
 		WeatherCode         int     `json:"weather_code"`
 	} `json:"current"`
 	Hourly struct {
-		Time                     []string `json:"time"`
-		PrecipitationProbability []int    `json:"precipitation_probability"`
+		Time                     []string  `json:"time"`
+		PrecipitationProbability []int     `json:"precipitation_probability"`
+		ApparentTemperature      []float64 `json:"apparent_temperature"`
+		WindSpeed10m             []float64 `json:"wind_speed_10m"`
 	} `json:"hourly"`
 }
 
 // WeatherSummary holds user-facing rounded weather metrics in Polish.
 type WeatherSummary struct {
-	City          string
-	TempC         int
-	ApparentC     int
-	WindMS        int
-	RainChance2h  int
-	Description   string
-	UpdatedAtText string
-	Signature     string
+	City             string
+	TempC            int
+	ApparentC        int
+	MaxApparentC     int
+	MaxApparentTime  string
+	WindMS           int
+	MaxWindMS        int
+	MaxWindTime      string
+	RainChance2h     int
+	MaxRainToday     int
+	MaxRainTodayTime string
+	HideDailyMax     bool
+	Description      string
+	UpdatedAtText    string
+	Signature        string
 }
 
 func wmoPolish(code int) string {
@@ -117,6 +126,125 @@ func maxPrecipNext2h(currentTime string, hourlyTimes []string, probs []int) int 
 	return maxProb
 }
 
+func hourMinuteFromISO(ts string) string {
+	if idx := strings.Index(ts, "T"); idx != -1 && len(ts) >= idx+6 {
+		return ts[idx+1 : idx+6]
+	}
+	return ""
+}
+
+func hourFromISO(ts string) int {
+	if idx := strings.Index(ts, "T"); idx != -1 && len(ts) >= idx+3 {
+		h := ts[idx+1 : idx+3]
+		if h[0] >= '0' && h[0] <= '9' && h[1] >= '0' && h[1] <= '9' {
+			return int(h[0]-'0')*10 + int(h[1]-'0')
+		}
+	}
+	return -1
+}
+
+func remainingDayMaxInt(currentTime string, hourlyTimes []string, vals []int) (int, string) {
+	if len(currentTime) < 13 {
+		return 0, ""
+	}
+	prefix := currentTime[:10] + "T"
+	curHour := currentTime[:13] + ":00"
+	n := len(hourlyTimes)
+	if len(vals) < n {
+		n = len(vals)
+	}
+	found := false
+	maxVal := 0
+	maxTime := ""
+	for i := 0; i < n; i++ {
+		ts := hourlyTimes[i]
+		if !strings.HasPrefix(ts, prefix) || ts < curHour {
+			continue
+		}
+		if !found || vals[i] > maxVal {
+			found = true
+			maxVal = vals[i]
+			maxTime = hourMinuteFromISO(ts)
+		}
+	}
+	return maxVal, maxTime
+}
+
+func remainingDayMaxRoundedFloat(currentTime string, hourlyTimes []string, vals []float64) (int, string) {
+	if len(currentTime) < 13 {
+		return 0, ""
+	}
+	prefix := currentTime[:10] + "T"
+	curHour := currentTime[:13] + ":00"
+	n := len(hourlyTimes)
+	if len(vals) < n {
+		n = len(vals)
+	}
+	found := false
+	maxVal := 0.0
+	maxTime := ""
+	for i := 0; i < n; i++ {
+		ts := hourlyTimes[i]
+		if !strings.HasPrefix(ts, prefix) || ts < curHour {
+			continue
+		}
+		if !found || vals[i] > maxVal {
+			found = true
+			maxVal = vals[i]
+			maxTime = hourMinuteFromISO(ts)
+		}
+	}
+	if !found {
+		return 0, ""
+	}
+	return int(math.Round(maxVal)), maxTime
+}
+
+func buildWeatherSummary(city string, parsed openMeteoResponse) *WeatherSummary {
+	c := parsed.Current
+	temp := int(math.Round(c.Temperature2m))
+	apparent := int(math.Round(c.ApparentTemperature))
+	wind := int(math.Round(c.WindSpeed10m))
+	rain := maxPrecipNext2h(c.Time, parsed.Hourly.Time, parsed.Hourly.PrecipitationProbability)
+
+	hideMax := hourFromISO(c.Time) >= 22
+	var (
+		maxRain, maxApparent, maxWind             int
+		maxRainTime, maxApparentTime, maxWindTime string
+	)
+	if !hideMax {
+		maxRain, maxRainTime = remainingDayMaxInt(c.Time, parsed.Hourly.Time, parsed.Hourly.PrecipitationProbability)
+		maxApparent, maxApparentTime = remainingDayMaxRoundedFloat(c.Time, parsed.Hourly.Time, parsed.Hourly.ApparentTemperature)
+		maxWind, maxWindTime = remainingDayMaxRoundedFloat(c.Time, parsed.Hourly.Time, parsed.Hourly.WindSpeed10m)
+	}
+
+	desc := wmoPolish(c.WeatherCode)
+	updated := hourMinuteFromISO(c.Time)
+
+	sig := fmt.Sprintf("%s|%d|%d|%d@%s|%d|%d@%s|%d|%d@%s|hide=%t|%s|%s",
+		city, temp, apparent, maxApparent, maxApparentTime,
+		wind, maxWind, maxWindTime,
+		rain, maxRain, maxRainTime,
+		hideMax, desc, updated)
+	return &WeatherSummary{
+		City:             city,
+		TempC:            temp,
+		ApparentC:        apparent,
+		MaxApparentC:     maxApparent,
+		MaxApparentTime:  maxApparentTime,
+		WindMS:           wind,
+		MaxWindMS:        maxWind,
+		MaxWindTime:      maxWindTime,
+		RainChance2h:     rain,
+		MaxRainToday:     maxRain,
+		MaxRainTodayTime: maxRainTime,
+		HideDailyMax:     hideMax,
+		Description:      desc,
+		UpdatedAtText:    updated,
+		Signature:        sig,
+	}
+}
+
 func buildHTTPClient(caFile string) (*http.Client, string) {
 	caStatus := "system pool"
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -173,29 +301,7 @@ func fetchWeather(client *http.Client, url, city string) (*WeatherSummary, error
 		return nil, fmt.Errorf("JSON error: %w", err)
 	}
 
-	c := parsed.Current
-	temp := int(math.Round(c.Temperature2m))
-	apparent := int(math.Round(c.ApparentTemperature))
-	wind := int(math.Round(c.WindSpeed10m))
-	rain := maxPrecipNext2h(c.Time, parsed.Hourly.Time, parsed.Hourly.PrecipitationProbability)
-	desc := wmoPolish(c.WeatherCode)
-
-	updated := c.Time
-	if idx := strings.Index(updated, "T"); idx != -1 && len(updated) >= idx+6 {
-		updated = updated[idx+1 : idx+6]
-	}
-
-	sig := fmt.Sprintf("%s|%d|%d|%d|%d|%s|%s", city, temp, apparent, wind, rain, desc, updated)
-	return &WeatherSummary{
-		City:          city,
-		TempC:         temp,
-		ApparentC:     apparent,
-		WindMS:        wind,
-		RainChance2h:  rain,
-		Description:   desc,
-		UpdatedAtText: updated,
-		Signature:     sig,
-	}, nil
+	return buildWeatherSummary(city, parsed), nil
 }
 
 func formatShortErr(err error) string {
