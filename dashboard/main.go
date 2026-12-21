@@ -11,7 +11,11 @@ import (
 	_ "time/tzdata"
 )
 
-const renderedPNGPath = "/tmp/dashboard.png"
+const (
+	weatherPNGPath = "/tmp/dashboard_weather.png"
+	tramPNGPath    = "/tmp/dashboard_tram.png"
+	fullPNGPath    = "/tmp/dashboard_full.png"
+)
 
 var fbinkCandidates = []string{
 	"/var/local/kmc/bin/fbink",
@@ -31,7 +35,7 @@ func findFBInk() (string, bool) {
 	return "", false
 }
 
-func drawPNG(path string, fullClear bool) (string, error) {
+func drawPNGAt(path string, y int, fullClear bool) (string, error) {
 	fbink, ok := findFBInk()
 	if !ok {
 		return "", fmt.Errorf("fbink not found")
@@ -41,7 +45,7 @@ func drawPNG(path string, fullClear bool) (string, error) {
 	if fullClear {
 		args = append(args, "-c", "-f")
 	}
-	args = append(args, "-g", fmt.Sprintf("file=%s,x=0,y=0", path))
+	args = append(args, "-g", fmt.Sprintf("file=%s,x=0,y=%d", path, y))
 
 	if err := exec.Command(fbink, args...).Run(); err != nil {
 		return fbink, fmt.Errorf("fbink failed: %w", err)
@@ -61,12 +65,14 @@ func main() {
 	apiURL := flag.String("url", defaultWeatherURL, "Open-Meteo HTTPS JSON endpoint")
 	city := flag.String("city", "Wrocław", "city label shown on weather card")
 	caFile := flag.String("ca", defaultCAFile, "path to PEM CA bundle for TLS verification")
+	mpkCachePath := flag.String("mpk-cache", defaultMPKCache, "path to filtered GTFS cache JSON for Kępińska 23018")
 	touchDev := flag.String("touch", "/dev/input/event1", "evdev touch device path")
-	interval := flag.Duration("interval", 30*time.Minute, "automatic refresh interval after successful fetch")
+	interval := flag.Duration("interval", 30*time.Minute, "automatic weather refresh interval")
+	mpkInterval := flag.Duration("mpk-interval", 60*time.Second, "automatic live tram position refresh interval")
 	retryInterval := flag.Duration("retry", 15*time.Second, "retry interval while offline or failing")
 	duration := flag.Duration("duration", 0, "total runtime before exiting (0 = persistent until signal)")
 	once := flag.Bool("once", false, "fetch and render once, then exit")
-	dryRun := flag.Bool("dry-run", false, "fetch API and log output without calling fbink")
+	dryRun := flag.Bool("dry-run", false, "fetch APIs and log output without calling fbink")
 	previewPath := flag.String("preview", "", "optional path to write full 600x800 PNG preview")
 	flag.Parse()
 
@@ -78,8 +84,8 @@ func main() {
 	loc := loadLocalTZ()
 
 	client, caStatus := buildHTTPClient(*caFile)
-	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], interval=%s, retry=%s)\n",
-		*city, caStatus, fontInfo, interval.String(), retryInterval.String())
+	fmt.Printf("starting kindle-dashboard (city=%s, ca=%s, fonts=[%s], weather=%s, mpk=%s, retry=%s)\n",
+		*city, caStatus, fontInfo, interval.String(), mpkInterval.String(), retryInterval.String())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -101,14 +107,59 @@ func main() {
 	}
 
 	var lastWeather *WeatherSummary
-	var lastErr error
-	lastCheckedAt := ""
-	firstDraw := true
+	var lastWeatherErr error
+	lastWeatherAt := ""
 
-	renderAndDraw := func(refreshing bool, full bool) {
-		img, rerr := renderWeatherImage(fonts, lastWeather, lastErr, *retryInterval, lastCheckedAt, refreshing, full)
+	var mpkCache *MPKCache
+	var lastTramRows []TramRow
+	var lastTramErr error
+	lastTramLiveOK := false
+	lastTramAt := ""
+
+	drawWeatherBand := func(refreshing bool) {
+		if *dryRun {
+			return
+		}
+		img, rerr := renderWeatherImage(fonts, lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, refreshing, false)
 		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "render error: %v\n", rerr)
+			fmt.Fprintf(os.Stderr, "weather render error: %v\n", rerr)
+			return
+		}
+		if serr := savePNG(weatherPNGPath, img); serr != nil {
+			fmt.Fprintf(os.Stderr, "weather save error: %v\n", serr)
+			return
+		}
+		if _, derr := drawPNGAt(weatherPNGPath, 0, false); derr != nil {
+			fmt.Fprintf(os.Stderr, "weather draw error: %v\n", derr)
+		}
+	}
+
+	drawTramBand := func() {
+		if *dryRun {
+			return
+		}
+		img, rerr := renderTramBandImage(fonts, lastTramRows, lastTramErr, lastTramLiveOK, lastTramAt)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "tram render error: %v\n", rerr)
+			return
+		}
+		if serr := savePNG(tramPNGPath, img); serr != nil {
+			fmt.Fprintf(os.Stderr, "tram save error: %v\n", serr)
+			return
+		}
+		if _, derr := drawPNGAt(tramPNGPath, tramBandY, false); derr != nil {
+			fmt.Fprintf(os.Stderr, "tram draw error: %v\n", derr)
+		}
+	}
+
+	drawFull := func(fullClear bool) {
+		img, rerr := renderFullDashboardImage(
+			fonts,
+			lastWeather, lastWeatherErr, *retryInterval, lastWeatherAt, false,
+			lastTramRows, lastTramErr, lastTramLiveOK, lastTramAt,
+		)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "full render error: %v\n", rerr)
 			return
 		}
 		if *previewPath != "" {
@@ -121,53 +172,94 @@ func main() {
 		if *dryRun {
 			return
 		}
-		if serr := savePNG(renderedPNGPath, img); serr != nil {
-			fmt.Fprintf(os.Stderr, "save PNG error: %v\n", serr)
+		if serr := savePNG(fullPNGPath, img); serr != nil {
+			fmt.Fprintf(os.Stderr, "full save error: %v\n", serr)
 			return
 		}
-		renderer, derr := drawPNG(renderedPNGPath, full)
-		if derr != nil {
-			fmt.Fprintf(os.Stderr, "draw error (%s): %v\n", renderer, derr)
-			return
+		if renderer, derr := drawPNGAt(fullPNGPath, 0, fullClear); derr != nil {
+			fmt.Fprintf(os.Stderr, "full draw error (%s): %v\n", renderer, derr)
+		} else {
+			fmt.Printf("rendered full dashboard using %s (fullClear=%t)\n", renderer, fullClear)
 		}
-		fmt.Printf("rendered using %s (fullClear=%t, busy=%t)\n", renderer, full, refreshing)
 	}
 
-	doFetch := func(reason string) time.Duration {
+	doFetchWeather := func(reason string) time.Duration {
 		w, ferr := fetchWeather(client, *apiURL, *city)
 		nowLocal := time.Now().In(loc)
 		if ferr != nil {
-			lastErr = ferr
-			fmt.Printf("[%s] (%s) fetch error: %v (retry in %s)\n", nowLocal.Format("15:04:05"), reason, ferr, *retryInterval)
+			lastWeatherErr = ferr
+			fmt.Printf("[%s] weather(%s) error: %v (retry in %s)\n", nowLocal.Format("15:04:05"), reason, ferr, *retryInterval)
 			return *retryInterval
 		}
 		lastWeather = w
-		lastErr = nil
-		lastCheckedAt = nowLocal.Format("15:04:05")
-		fmt.Printf("[%s] (%s) fetched: %dC (odcz. %dC) %s, wiatr %d m/s, opady2h %d%%\n",
-			lastCheckedAt, reason, w.TempC, w.ApparentC, w.Description, w.WindMS, w.RainChance2h)
+		lastWeatherErr = nil
+		lastWeatherAt = nowLocal.Format("15:04:05")
+		fmt.Printf("[%s] weather(%s): %dC (odcz. %dC) %s, wiatr %d m/s, opady2h %d%%\n",
+			lastWeatherAt, reason, w.TempC, w.ApparentC, w.Description, w.WindMS, w.RainChance2h)
 		return *interval
 	}
 
-	nextWait := doFetch("startup")
-	renderAndDraw(false, firstDraw || *previewPath != "")
-	firstDraw = false
+	doFetchMPK := func(reason string) time.Duration {
+		nowLocal := time.Now().In(loc)
+		today := nowLocal.Format("20060102")
+		if mpkCache == nil || mpkCache.FeedDate != today {
+			c, err := ensureMPKSchedule(client, *mpkCachePath, nowLocal)
+			if err != nil {
+				lastTramErr = err
+				lastTramLiveOK = false
+				fmt.Printf("[%s] mpk(%s) schedule error: %v (retry in %s)\n", nowLocal.Format("15:04:05"), reason, err, *retryInterval)
+				return *retryInterval
+			}
+			mpkCache = c
+			fmt.Printf("[%s] mpk(%s) schedule loaded: feed=%s src=%s lines=%v deps=%d\n",
+				nowLocal.Format("15:04:05"), reason, c.FeedDate, c.SourceName, c.Lines, len(c.Departures))
+		}
+
+		vehicles, vErr := fetchLiveTrams(client, mpkCache.Lines)
+		if vErr != nil {
+			lastTramLiveOK = false
+			fmt.Printf("[%s] mpk(%s) live GPS error: %v\n", nowLocal.Format("15:04:05"), reason, vErr)
+		} else {
+			lastTramLiveOK = true
+		}
+
+		lastTramErr = nil
+		lastTramRows = buildTramRows(mpkCache, vehicles, nowLocal, 4)
+		lastTramAt = nowLocal.Format("15:04")
+
+		var summary []string
+		for _, r := range lastTramRows {
+			pos := r.Position
+			if pos == "" {
+				pos = "-"
+			}
+			summary = append(summary, fmt.Sprintf("%s %s %s [%s]", r.Line, r.Headsign, r.TimeText, pos))
+		}
+		fmt.Printf("[%s] mpk(%s) rows(live=%t): %v\n", nowLocal.Format("15:04:05"), reason, lastTramLiveOK, summary)
+		return *mpkInterval
+	}
+
+	nextWeatherWait := doFetchWeather("startup")
+	nextMPKWait := doFetchMPK("startup")
+	drawFull(true)
 
 	if *once {
 		return
 	}
 
-	waitTimer := time.NewTimer(nextWait)
-	defer waitTimer.Stop()
+	weatherTimer := time.NewTimer(nextWeatherWait)
+	defer weatherTimer.Stop()
+	mpkTimer := time.NewTimer(nextMPKWait)
+	defer mpkTimer.Stop()
 
-	resetTimer := func(d time.Duration) {
-		if !waitTimer.Stop() {
+	resetTimer := func(t *time.Timer, d time.Duration) {
+		if !t.Stop() {
 			select {
-			case <-waitTimer.C:
+			case <-t.C:
 			default:
 			}
 		}
-		waitTimer.Reset(d)
+		t.Reset(d)
 	}
 
 	for {
@@ -181,17 +273,25 @@ func main() {
 		case tap := <-tapCh:
 			if refreshButtonHitBox.Contains(tap.X, tap.Y) {
 				fmt.Printf("[%s] tap (%d,%d) -> refresh button\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
-				renderAndDraw(true, false)
-				nextWait = doFetch("touch")
-				renderAndDraw(false, false)
-				resetTimer(nextWait)
+				drawWeatherBand(true)
+				nextWeatherWait = doFetchWeather("touch")
+				drawWeatherBand(false)
+				resetTimer(weatherTimer, nextWeatherWait)
+
+				nextMPKWait = doFetchMPK("touch")
+				drawTramBand()
+				resetTimer(mpkTimer, nextMPKWait)
 			} else {
 				fmt.Printf("[%s] tap (%d,%d)\n", time.Now().In(loc).Format("15:04:05"), tap.X, tap.Y)
 			}
-		case <-waitTimer.C:
-			nextWait = doFetch("timer")
-			renderAndDraw(false, false)
-			resetTimer(nextWait)
+		case <-weatherTimer.C:
+			nextWeatherWait = doFetchWeather("timer")
+			drawWeatherBand(false)
+			resetTimer(weatherTimer, nextWeatherWait)
+		case <-mpkTimer.C:
+			nextMPKWait = doFetchMPK("timer")
+			drawTramBand()
+			resetTimer(mpkTimer, nextMPKWait)
 		}
 	}
 }

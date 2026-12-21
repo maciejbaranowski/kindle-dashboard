@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +20,8 @@ const (
 	screenWidth  = 600
 	screenHeight = 800
 	weatherBandH = 160 // top 20% of 800px screen
+	tramBandY    = 160 // next 20% directly below weather (y=160..320)
+	tramBandH    = 160
 	dpi          = 167 // Kindle 7 (KT2) panel DPI
 
 	// Outer delicate weather frame inside top 20%
@@ -27,19 +30,25 @@ const (
 	frameX1 = screenWidth - 13
 	frameY1 = weatherBandH - 13
 
-	// Visual "Odśwież" pill button in top-right of weather card
-	refreshBtnX0 = 466
+	// Outer delicate tram frame inside y=160..320 (same style & 13px gap below weather frame)
+	tramFrameX0 = 12
+	tramFrameY0 = 0
+	tramFrameX1 = screenWidth - 13
+	tramFrameY1 = tramBandH - 13
+
+	// Visual square refresh icon button (half the width of the old 106px pill)
+	refreshBtnX0 = 520
 	refreshBtnY0 = 24
 	refreshBtnX1 = 572
-	refreshBtnY1 = 56
+	refreshBtnY1 = 76
 )
 
-// refreshButtonHitBox is intentionally wider/taller than the visual button for comfortable IR touch.
+// refreshButtonHitBox adds finger padding around the 52x52 square button for comfortable IR touch.
 var refreshButtonHitBox = Rect{
-	X0: 448,
+	X0: 500,
 	Y0: 12,
 	X1: 588,
-	Y1: 72,
+	Y1: 92,
 }
 
 var regularFontCandidates = []string{
@@ -191,23 +200,137 @@ func drawVerticalLine(img *image.Gray, x, y0, y1 int, col color.Gray) {
 	}
 }
 
-func drawRefreshButton(img *image.Gray, fs *fontSet, busy bool) error {
-	btnFace, err := newFace(fs.bold, 6.8)
-	if err != nil {
-		return err
+func blendGray(img *image.Gray, x, y int, fg color.Gray, alpha float64) {
+	if alpha <= 0 || !image.Pt(x, y).In(img.Bounds()) {
+		return
 	}
-	defer btnFace.Close()
+	if alpha > 1 {
+		alpha = 1
+	}
+	bg := float64(img.GrayAt(x, y).Y)
+	out := bg*(1-alpha) + float64(fg.Y)*alpha
+	img.SetGray(x, y, color.Gray{Y: uint8(math.Round(out))})
+}
 
-	centerX := (refreshBtnX0 + refreshBtnX1) / 2
-	baselineY := (refreshBtnY0+refreshBtnY1)/2 + 5
+func distToSegment(px, py, x1, y1, x2, y2 float64) float64 {
+	dx, dy := x2-x1, y2-y1
+	lenSq := dx*dx + dy*dy
+	if lenSq == 0 {
+		return math.Hypot(px-x1, py-y1)
+	}
+	t := ((px-x1)*dx + (py-y1)*dy) / lenSq
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	return math.Hypot(px-(x1+t*dx), py-(y1+t*dy))
+}
+
+func drawAntiAliasedArc(img *image.Gray, cx, cy, radius, stroke, startDeg, endDeg float64, fg color.Gray) {
+	halfStroke := stroke / 2
+	pad := int(math.Ceil(radius + halfStroke + 2))
+	for y := int(math.Floor(cy)) - pad; y <= int(math.Ceil(cy))+pad; y++ {
+		for x := int(math.Floor(cx)) - pad; x <= int(math.Ceil(cx))+pad; x++ {
+			dx, dy := float64(x)-cx, float64(y)-cy
+			r := math.Hypot(dx, dy)
+			radialDist := math.Abs(r - radius)
+			if radialDist > halfStroke+1.0 {
+				continue
+			}
+			deg := math.Atan2(dy, dx) * 180 / math.Pi
+			if deg < 0 {
+				deg += 360
+			}
+			inAngle := false
+			if startDeg <= endDeg {
+				inAngle = deg >= startDeg && deg <= endDeg
+			} else {
+				inAngle = deg >= startDeg || deg <= endDeg
+			}
+			if !inAngle {
+				// Round cap at both arc endpoints
+				sx, sy := cx+radius*math.Cos(startDeg*math.Pi/180), cy+radius*math.Sin(startDeg*math.Pi/180)
+				ex, ey := cx+radius*math.Cos(endDeg*math.Pi/180), cy+radius*math.Sin(endDeg*math.Pi/180)
+				capDist := math.Min(math.Hypot(float64(x)-sx, float64(y)-sy), math.Hypot(float64(x)-ex, float64(y)-ey))
+				if capDist <= halfStroke+1.0 {
+					blendGray(img, x, y, fg, halfStroke+0.5-capDist)
+				}
+				continue
+			}
+			blendGray(img, x, y, fg, halfStroke+0.5-radialDist)
+		}
+	}
+}
+
+func fillTriangleAA(img *image.Gray, ax, ay, bx, by, cx, cy float64, fg color.Gray) {
+	minX := int(math.Floor(math.Min(ax, math.Min(bx, cx)))) - 1
+	maxX := int(math.Ceil(math.Max(ax, math.Max(bx, cx)))) + 1
+	minY := int(math.Floor(math.Min(ay, math.Min(by, cy)))) - 1
+	maxY := int(math.Ceil(math.Max(ay, math.Max(by, cy)))) + 1
+
+	sign := func(px, py, x1, y1, x2, y2 float64) float64 {
+		return (px-x2)*(y1-y2) - (x1-x2)*(py-y2)
+	}
+
+	for y := minY; y <= maxY; y++ {
+		for x := minX; x <= maxX; x++ {
+			px, py := float64(x), float64(y)
+			d1 := sign(px, py, ax, ay, bx, by)
+			d2 := sign(px, py, bx, by, cx, cy)
+			d3 := sign(px, py, cx, cy, ax, ay)
+			hasNeg := (d1 < 0) || (d2 < 0) || (d3 < 0)
+			hasPos := (d1 > 0) || (d2 > 0) || (d3 > 0)
+			if !(hasNeg && hasPos) {
+				blendGray(img, x, y, fg, 1.0)
+				continue
+			}
+			edgeDist := math.Min(
+				distToSegment(px, py, ax, ay, bx, by),
+				math.Min(distToSegment(px, py, bx, by, cx, cy), distToSegment(px, py, cx, cy, ax, ay)),
+			)
+			if edgeDist < 1.0 {
+				blendGray(img, x, y, fg, 1.0-edgeDist)
+			}
+		}
+	}
+}
+
+func drawRefreshIcon(img *image.Gray, cx, cy, radius, stroke float64, fg color.Gray) {
+	// Classic two-arrow clockwise circular refresh icon
+	drawAntiAliasedArc(img, cx, cy, radius, stroke, 200, 340, fg)
+	drawAntiAliasedArc(img, cx, cy, radius, stroke, 20, 160, fg)
+
+	headLen := 7.0
+	headHalfW := 5.0
+	drawHead := func(angleDeg float64) {
+		rad := angleDeg * math.Pi / 180
+		// Base of arrowhead sits slightly behind the arc end, tip points clockwise along tangent
+		bx := cx + radius*math.Cos(rad)
+		by := cy + radius*math.Sin(rad)
+		tx, ty := -math.Sin(rad), math.Cos(rad) // clockwise unit tangent
+		nx, ny := math.Cos(rad), math.Sin(rad)  // outward unit normal
+		tipX, tipY := bx+tx*headLen, by+ty*headLen
+		leftX, leftY := bx-tx*2.0+nx*headHalfW, by-ty*2.0+ny*headHalfW
+		rightX, rightY := bx-tx*2.0-nx*headHalfW, by-ty*2.0-ny*headHalfW
+		fillTriangleAA(img, tipX, tipY, leftX, leftY, rightX, rightY, fg)
+	}
+
+	drawHead(335)
+	drawHead(155)
+}
+
+func drawRefreshButton(img *image.Gray, _ *fontSet, busy bool) error {
+	cx := float64(refreshBtnX0+refreshBtnX1) / 2.0
+	cy := float64(refreshBtnY0+refreshBtnY1) / 2.0
 
 	if busy {
-		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 8, color.Gray{Y: 35})
-		drawTextCentered(img, btnFace, color.Gray{Y: 255}, centerX, baselineY, "Ładuję...")
+		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, color.Gray{Y: 35})
+		drawRefreshIcon(img, cx, cy, 13.0, 2.8, color.Gray{Y: 255})
 	} else {
-		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 8, color.Gray{Y: 250})
-		drawRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 8, 1, color.Gray{Y: 95})
-		drawTextCentered(img, btnFace, color.Gray{Y: 25}, centerX, baselineY, "Odśwież")
+		fillRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, color.Gray{Y: 250})
+		drawRoundedRect(img, refreshBtnX0, refreshBtnY0, refreshBtnX1, refreshBtnY1, 10, 1, color.Gray{Y: 95})
+		drawRefreshIcon(img, cx, cy, 13.0, 2.8, color.Gray{Y: 25})
 	}
 	return nil
 }
@@ -330,6 +453,169 @@ func renderWeatherImage(fs *fontSet, w *WeatherSummary, fetchErr error, retryIn 
 		drawTextRight(img, metaFace, muted, refreshBtnX1, 130, checkedAt)
 	}
 
+	return img, nil
+}
+
+func drawHorizontalLine(img *image.Gray, x0, x1, y int, col color.Gray) {
+	for x := x0; x <= x1; x++ {
+		img.SetGray(x, y, col)
+	}
+}
+
+func truncateToWidth(face font.Face, s string, maxPx int) string {
+	d := &font.Drawer{Face: face}
+	if d.MeasureString(s).Round() <= maxPx {
+		return s
+	}
+	rs := []rune(s)
+	for len(rs) > 1 {
+		rs = rs[:len(rs)-1]
+		cand := string(rs) + "…"
+		if d.MeasureString(cand).Round() <= maxPx {
+			return cand
+		}
+	}
+	return s
+}
+
+func drawTramCardOn(img *image.Gray, offsetY int, fs *fontSet, rows []TramRow, tramErr error, liveOK bool, checkedAt string) error {
+	black := color.Gray{Y: 0}
+	dark := color.Gray{Y: 45}
+	mid := color.Gray{Y: 95}
+	muted := color.Gray{Y: 130}
+	borderCol := color.Gray{Y: 90}
+	dividerCol := color.Gray{Y: 195}
+
+	fy0 := offsetY + tramFrameY0
+	fy1 := offsetY + tramFrameY1
+	drawRoundedRect(img, tramFrameX0, fy0, tramFrameX1, fy1, 12, 2, borderCol)
+
+	hdrFace, err := newFace(fs.bold, 6.8)
+	if err != nil {
+		return err
+	}
+	defer hdrFace.Close()
+
+	metaFace, err := newFace(fs.regular, 6.0)
+	if err != nil {
+		return err
+	}
+	defer metaFace.Close()
+
+	lineFace, err := newFace(fs.bold, 8.8)
+	if err != nil {
+		return err
+	}
+	defer lineFace.Close()
+
+	dirFace, err := newFace(fs.regular, 8.0)
+	if err != nil {
+		return err
+	}
+	defer dirFace.Close()
+
+	timeFace, err := newFace(fs.bold, 8.2)
+	if err != nil {
+		return err
+	}
+	defer timeFace.Close()
+
+	posBoldFace, err := newFace(fs.bold, 7.6)
+	if err != nil {
+		return err
+	}
+	defer posBoldFace.Close()
+
+	posFace, err := newFace(fs.regular, 7.6)
+	if err != nil {
+		return err
+	}
+	defer posFace.Close()
+
+	// Header row
+	drawTextLeft(img, hdrFace, mid, tramFrameX0+18, fy0+22, "KĘPIŃSKA · KIER. CENTRUM")
+	statusLabel := "rozkład"
+	if liveOK {
+		statusLabel = "GPS live"
+	}
+	if checkedAt != "" {
+		statusLabel = fmt.Sprintf("%s · %s", statusLabel, checkedAt)
+	}
+	drawTextRight(img, metaFace, muted, tramFrameX1-18, fy0+22, statusLabel)
+	drawHorizontalLine(img, tramFrameX0+14, tramFrameX1-14, fy0+30, dividerCol)
+
+	if len(rows) == 0 {
+		msg := "Brak kolejnych odjazdów w rozkładzie"
+		if tramErr != nil {
+			msg = "MPK — " + formatShortErr(tramErr)
+		}
+		drawTextLeft(img, dirFace, dark, tramFrameX0+18, fy0+82, msg)
+		return nil
+	}
+
+	// Column geometry: line | headsign | planned time | live position
+	const (
+		colLineCenter = tramFrameX0 + 38  // x=50
+		pipe1X        = tramFrameX0 + 64  // x=76
+		colDirX       = tramFrameX0 + 76  // x=88
+		colDirMaxW    = 205               // fits cleanly before pipe2
+		pipe2X        = tramFrameX0 + 290 // x=302
+		colTimeCenter = tramFrameX0 + 332 // x=344
+		pipe3X        = tramFrameX0 + 374 // x=386
+		colPosX       = tramFrameX0 + 386 // x=398
+	)
+
+	rowStartY := fy0 + 54
+	rowStep := 27
+	for i := 0; i < len(rows) && i < 4; i++ {
+		r := rows[i]
+		baseY := rowStartY + i*rowStep
+
+		// Subtle horizontal guide between rows
+		if i > 0 {
+			drawHorizontalLine(img, tramFrameX0+18, tramFrameX1-18, baseY-19, color.Gray{Y: 235})
+		}
+
+		// Column pipes matching requested "linia | kierunek | godzina | położenie"
+		drawVerticalLine(img, pipe1X, baseY-13, baseY+3, dividerCol)
+		drawVerticalLine(img, pipe2X, baseY-13, baseY+3, dividerCol)
+		drawVerticalLine(img, pipe3X, baseY-13, baseY+3, dividerCol)
+
+		drawTextCentered(img, lineFace, black, colLineCenter, baseY, r.Line)
+		drawTextLeft(img, dirFace, dark, colDirX, baseY, truncateToWidth(dirFace, r.Headsign, colDirMaxW))
+		drawTextCentered(img, timeFace, black, colTimeCenter, baseY, r.TimeText)
+
+		switch r.Position {
+		case "dojeżdża":
+			drawTextLeft(img, posBoldFace, black, colPosX, baseY, r.Position)
+		case "ruszył z pętli":
+			drawTextLeft(img, posFace, dark, colPosX, baseY, r.Position)
+		case "na pętli":
+			drawTextLeft(img, posFace, mid, colPosX, baseY, r.Position)
+		default:
+			drawTextLeft(img, posFace, color.Gray{Y: 165}, colPosX, baseY, "—")
+		}
+	}
+	return nil
+}
+
+func renderTramBandImage(fs *fontSet, rows []TramRow, tramErr error, liveOK bool, checkedAt string) (*image.Gray, error) {
+	img := image.NewGray(image.Rect(0, 0, screenWidth, tramBandH))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
+	if err := drawTramCardOn(img, 0, fs, rows, tramErr, liveOK, checkedAt); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+func renderFullDashboardImage(fs *fontSet, w *WeatherSummary, wErr error, retryIn time.Duration, wCheckedAt string, refreshing bool, rows []TramRow, tErr error, liveOK bool, tCheckedAt string) (*image.Gray, error) {
+	img, err := renderWeatherImage(fs, w, wErr, retryIn, wCheckedAt, refreshing, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := drawTramCardOn(img, tramBandY, fs, rows, tErr, liveOK, tCheckedAt); err != nil {
+		return nil, err
+	}
 	return img, nil
 }
 
